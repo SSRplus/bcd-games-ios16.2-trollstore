@@ -403,7 +403,7 @@ index 0000000..bfe4b0e
 +
 +#endif /* MADEIRA_ASTC_H */
 diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
-index 51d7895..c25d00e 100644
+index 51d7895..eee7153 100644
 --- a/src/winemetal/unix/winemetal_unix.c
 +++ b/src/winemetal/unix/winemetal_unix.c
 @@ -44,6 +44,10 @@ extern kern_return_t bootstrap_look_up(mach_port_t bp, const char *service_name,
@@ -767,10 +767,10 @@ index 51d7895..c25d00e 100644
        wmt_stale_check(body->src, "blit copy src"); wmt_stale_check(body->dst, "blit copy dst");
        [encoder copyFromBuffer:(id<MTLBuffer>)body->src
                   sourceOffset:body->src_offset
-@@ -3020,6 +3327,13 @@ _MTLBlitCommandEncoder_encodeCommands(void *obj) {
+@@ -3018,6 +3325,13 @@ _MTLBlitCommandEncoder_encodeCommands(void *obj) {
+        * Depth32Float_Stencil8 texture is 4 or 1 bytes per pixel, not the
+        * combined format's, and this check silently dropped every depth capture
         * (all-zero DepthTarget files in ph-rdr55). */
-       if (!body->options && !texture_upload_pitch_ok(src, body->size.width, body->bytes_per_row))
-         break;
 +      if (is_astc4x4([src pixelFormat])) {
 +        /* madeira-bcd 0021: the reader expects the RGBA8 texels of a remapped
 +         * BC texture; ASTC blocks would be garbage to it. */
@@ -778,9 +778,9 @@ index 51d7895..c25d00e 100644
 +                  (unsigned)body->size.height);
 +        break;
 +      }
+       if (!body->options && !texture_upload_pitch_ok(src, body->size.width, body->bytes_per_row))
+         break;
        [encoder copyFromTexture:src
-                        sourceSlice:body->slice
-                        sourceLevel:body->level
 @@ -3034,6 +3348,12 @@ _MTLBlitCommandEncoder_encodeCommands(void *obj) {
      }
      case WMTBlitCommandCopyFromTextureToTexture: {
