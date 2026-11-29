@@ -22,6 +22,7 @@
 #include <os/proc.h>
 #include <setjmp.h>
 #include <dlfcn.h>
+#include <sys/sysctl.h>
 #include <CoreFoundation/CoreFoundation.h>
 
 // csops syscall - used to check CS_DEBUGGED flag
@@ -1609,4 +1610,44 @@ __attribute__((constructor(102), used)) static void madeira_metal_validation_opt
     setenv("MTL_DEBUG_LAYER_ERROR_MODE", "nslog", 1);
     setenv("MTL_DEBUG_LAYER_WARNING_MODE", "nslog", 1);
     setenv("CFLOG_FORCE_STDERR", "1", 1);
+}
+
+/* Raise BCD's own jetsam limit (Brick Rigs, iPhone15,3 iOS 16.2).
+ *
+ * increased-memory-limit gives 4095 MB on a 6 GB phone. On an iOS 16 GPU that
+ * cannot sample BC, every BC texture lives as RGBA8/RGBA16F -- 4 to 8 times its
+ * size -- and Brick Rigs was killed at phys=3967 MB while still loading. The
+ * memorystatus entitlement (ci/trollstore.entitlements, TrollStore grants it)
+ * lets us set our own limit; at this point we are the foreground app, so the
+ * system reclaims background apps before it touches us.
+ *
+ * Default: 86% of installed RAM (6 GB phone ~4.8 GB, 8 GB ~6.6 GB). Never lowers
+ * the limit. bcd.cfg "jetsam-limit-mb = N" sets it; 0 leaves it alone. The result
+ * shows up as the ml993 GET_MEMLIMIT_PROPERTIES line in the log. */
+__attribute__((constructor(103), used)) static void madeira_raise_jetsam_limit(void)
+{
+    struct { int32_t active; uint32_t active_attr; int32_t inactive; uint32_t inactive_attr; } props;
+    extern int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags, void *buffer, size_t buffersize);
+    unsigned long long memsize = 0;
+    size_t len = sizeof memsize;
+    long long want = madeira_cfg_int("jetsam-limit-mb", -1);
+    int rc;
+
+    if (want == 0) return;
+    if (want < 0) {
+        if (sysctlbyname("hw.memsize", &memsize, &len, NULL, 0) != 0 || memsize == 0) return;
+        want = (long long)((memsize >> 20) * 86 / 100);
+    }
+    memset(&props, 0, sizeof props);
+    if (memorystatus_control(8 /* GET_MEMLIMIT_PROPERTIES */, getpid(), 0, &props, sizeof props) == 0 &&
+        props.active > 0 && props.active >= want) {
+        fprintf(stderr, "[jetsam-limit] already %d MB >= %lld MB\n", props.active, want);
+        return;
+    }
+    props.active = props.inactive = (int32_t)want;
+    props.active_attr = props.inactive_attr = 1;   /* MEMORYSTATUS_MEMLIMIT_ATTR_FATAL */
+    rc = memorystatus_control(7 /* SET_MEMLIMIT_PROPERTIES */, getpid(), 0, &props, sizeof props);
+    if (rc != 0)   /* older form: the limit in MB is the flags argument */
+        rc = memorystatus_control(6 /* SET_JETSAM_TASK_LIMIT */, getpid(), (uint32_t)want, NULL, 0);
+    fprintf(stderr, "[jetsam-limit] set %lld MB: %s (errno=%d)\n", want, rc == 0 ? "ok" : "refused", rc ? errno : 0);
 }
