@@ -1,0 +1,87 @@
+diff --git a/src/nvapi/nvapi.cpp b/src/nvapi/nvapi.cpp
+index bc65eae..3cd69d6 100644
+--- a/src/nvapi/nvapi.cpp
++++ b/src/nvapi/nvapi.cpp
+@@ -171,6 +171,71 @@ NVAPI_INTERFACE NvAPI_D3D11_EndUAVOverlap(__in IUnknown *pDeviceOrContext) {
+   return NVAPI_OK;
+ }
+ 
++/* madeira-bcd (iOS 16 port, dxmt 0022): NvAPI_D3D11_CreateDevice and
++ * NvAPI_D3D11_CreateDeviceAndSwapChain. Older NVIDIA paths (Watch_Dogs'
++ * Disrupt engine) create their Direct3D 11 device through NVAPI and quit with
++ * "requires ... DirectX 11" when it is missing. As dxvk-nvapi: the ordinary
++ * D3D11 call, and the device reported as NVAPI_DEVICE_FEATURE_LEVEL_11_0 (3).
++ * The newer NVAPI headers no longer declare either function or the enum. */
++typedef HRESULT(WINAPI *madeira_pfn_D3D11CreateDevice)(IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT,
++                                                       const D3D_FEATURE_LEVEL *, UINT, UINT, ID3D11Device **,
++                                                       D3D_FEATURE_LEVEL *, ID3D11DeviceContext **);
++typedef HRESULT(WINAPI *madeira_pfn_D3D11CreateDeviceAndSwapChain)(
++    IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT, const D3D_FEATURE_LEVEL *, UINT, UINT,
++    const DXGI_SWAP_CHAIN_DESC *, IDXGISwapChain **, ID3D11Device **, D3D_FEATURE_LEVEL *, ID3D11DeviceContext **);
++static constexpr int kMadeiraNvDeviceFeatureLevel11_0 = 3;
++
++static FARPROC
++madeira_nv_d3d11_proc(const char *name) {
++  HMODULE d3d11 = GetModuleHandleW(L"d3d11.dll");
++  if (!d3d11)
++    d3d11 = LoadLibraryW(L"d3d11.dll");
++  return d3d11 ? GetProcAddress(d3d11, name) : nullptr;
++}
++
++static NvAPI_Status __cdecl
++madeira_nv_D3D11_CreateDevice(IDXGIAdapter *pAdapter, D3D_DRIVER_TYPE DriverType, HMODULE Software, UINT Flags,
++                              const D3D_FEATURE_LEVEL *pFeatureLevels, UINT FeatureLevels, UINT SDKVersion,
++                              ID3D11Device **ppDevice, D3D_FEATURE_LEVEL *pFeatureLevel,
++                              ID3D11DeviceContext **ppImmediateContext, int *pSupportedLevel) {
++  if (!pSupportedLevel)
++    return NVAPI_INVALID_ARGUMENT;
++  auto create = (madeira_pfn_D3D11CreateDevice)madeira_nv_d3d11_proc("D3D11CreateDevice");
++  const HRESULT hr = create ? create(pAdapter, DriverType, Software, Flags, pFeatureLevels, FeatureLevels, SDKVersion,
++                                     ppDevice, pFeatureLevel, ppImmediateContext)
++                            : E_FAIL;
++  char line[128];
++  snprintf(line, sizeof(line), "[nvapi] NvAPI_D3D11_CreateDevice -> hr=0x%08x (madeira-bcd 0022)", (unsigned)hr);
++  Logger::info(line);
++  if (FAILED(hr))
++    return NVAPI_ERROR;
++  *pSupportedLevel = kMadeiraNvDeviceFeatureLevel11_0;
++  return NVAPI_OK;
++}
++
++static NvAPI_Status __cdecl
++madeira_nv_D3D11_CreateDeviceAndSwapChain(IDXGIAdapter *pAdapter, D3D_DRIVER_TYPE DriverType, HMODULE Software,
++                                          UINT Flags, const D3D_FEATURE_LEVEL *pFeatureLevels, UINT FeatureLevels,
++                                          UINT SDKVersion, const DXGI_SWAP_CHAIN_DESC *pSwapChainDesc,
++                                          IDXGISwapChain **ppSwapChain, ID3D11Device **ppDevice,
++                                          D3D_FEATURE_LEVEL *pFeatureLevel, ID3D11DeviceContext **ppImmediateContext,
++                                          int *pSupportedLevel) {
++  if (!pSupportedLevel)
++    return NVAPI_INVALID_ARGUMENT;
++  auto create = (madeira_pfn_D3D11CreateDeviceAndSwapChain)madeira_nv_d3d11_proc("D3D11CreateDeviceAndSwapChain");
++  const HRESULT hr = create ? create(pAdapter, DriverType, Software, Flags, pFeatureLevels, FeatureLevels, SDKVersion,
++                                     pSwapChainDesc, ppSwapChain, ppDevice, pFeatureLevel, ppImmediateContext)
++                            : E_FAIL;
++  char line[128];
++  snprintf(line, sizeof(line), "[nvapi] NvAPI_D3D11_CreateDeviceAndSwapChain -> hr=0x%08x (madeira-bcd 0022)",
++           (unsigned)hr);
++  Logger::info(line);
++  if (FAILED(hr))
++    return NVAPI_ERROR;
++  *pSupportedLevel = kMadeiraNvDeviceFeatureLevel11_0;
++  return NVAPI_OK;
++}
++
+ NVAPI_INTERFACE NvAPI_D3D11_SetDepthBoundsTest(IUnknown *pDeviceOrContext,
+                                                NvU32 bEnable, float fMinDepth,
+                                                float fMaxDepth) {
+@@ -1289,6 +1354,10 @@ extern "C" __cdecl void *nvapi_QueryInterface(NvU32 id) {
+     return (void *)&NvAPI_D3D11_BeginUAVOverlap;
+   case 0x2216a357:
+     return (void *)&NvAPI_D3D11_EndUAVOverlap;
++  case 0x6a16d3a0:   /* madeira-bcd 0022 */
++    return (void *)&madeira_nv_D3D11_CreateDevice;
++  case 0xbb939ee5:   /* madeira-bcd 0022 */
++    return (void *)&madeira_nv_D3D11_CreateDeviceAndSwapChain;
+   case 0x7aaf7a04:
+     return (void *)&NvAPI_D3D11_SetDepthBoundsTest;
+   case 0x5f68da40:
