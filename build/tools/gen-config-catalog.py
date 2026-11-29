@@ -2838,7 +2838,8 @@ OVERLAY = {
                 "kind": "text", "default": "",
                 "sources": ["app/Madeira/WineProcessBridge.m", "tools/build-wine-extra-dlls.sh",
                             "tools/patch-wine-setupapi-devinst-lock.py", "tools/patch-wine-mfasfsrcsnk-winedmo.py",
-                            "tools/patch-wine-dxdiagn-directshow.py", "tools/patch-wine-combase-implicit-mta.py", "tools/build-dxcompiler.sh"],
+                            "tools/patch-wine-dxdiagn-directshow.py", "tools/patch-wine-combase-implicit-mta.py",
+                            "tools/patch-wine-wined3d-no3d-identity.py", "tools/build-dxcompiler.sh"],
                 "note": "A comma-separated list (dxva2, evr, xpsprint, sfc, sfc_os, tbs, twinapi.appcore, setupapi): each named DLL, which BCD ships as "
                         "<name>-optin.dll and never for every game, runs as <name>.dll for this game. For a program that "
                         "imports one and exits at once with c0000135 (\"Library dxva2.dll ... not found\"; Fort Solis, "
@@ -2875,6 +2876,8 @@ OVERLAY = {
                         "it instead of the old FXC compiler: wgpu games (skate. 2 PC port) do, and Wine's FXC cannot compile the Shader Model 5.1 "
                         "sampler array every wgpu shader with a texture declares (\"E5017: ... Shader model 5.1+ resource array\"; build 663). "
                         "mscms is Windows' colour management, which the Adobe AIR runtime's Adobe AIR.dll imports with msi.dll (Brawlhalla; build 668). "
+                        "wined3d is the third shipped name: wined3d-optin.dll's adapter without 3D (env.WINE_D3D_CONFIG = renderer=no3d) names the card of "
+                        "\"Look like this GPU\" instead of vendor 0000, for a game that reads its card through Direct3D 9 (Watch_Dogs' systemdetection64.dll; build 696). "
                         "An earlier session's links are removed when a name is gone. "
                         "Set it in the game's own file; read at session start. Auto-tune adds dxva2, xpsprint, oledlg, fwpuclnt, sensapi, gamingtcui, qwave, "
                         "xinputuap, httpapi, dbgcore, setupapi, dxdiagn, msvcp_win, bluetoothapis, gameinput, ntdsapi, mfplay, avicap32, coremessaging, combase, dxcompiler, mscms and (with "

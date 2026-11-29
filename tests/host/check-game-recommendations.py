@@ -548,7 +548,10 @@ NIGHT_NEW = {
     'dmc-devil-may-cry': (1, ['env.MADEIRA_EC_HOOK_TRACE = 0', 'env.MADEIRA_GUEST_LOG = all'], [(0, 1000000000), (598, 1000000000)], [], {'steamAppIDs': [220440], 'steamFolders': ['dmc devil may cry'], 'programs': [{'name': 'dmc-devilmaycry.exe'}]}),
     'football-manager-2020': (1, ['env.MADEIRA_EC_HOOK_TRACE = 0', 'exe-window-mb = 512', 'env.MADEIRA_OPTIN_DLLS = avicap32'], [(0, 1000000000), (575, 1000000000), (652, 1000000000)], [], {'steamAppIDs': [1100600], 'steamFolders': ['football manager 2020'], 'programs': [{'name': 'fm.exe', 'steam': True}]}),
     'momo-game': (1, ['env.MADEIRA_EC_HOOK_TRACE = 0', 'env.MADEIRA_OPTIN_DLLS = coremessaging'], [(0, 1000000000), (652, 1000000000)], [], {'programs': [{'name': 'momo game.exe'}]}),
-    'watch-dogs': (1, ['env.MADEIRA_EC_HOOK_TRACE = 0', 'env.MADEIRA_OPTIN_DLLS = dxdiagn,ddraw'], [(0, 1000000000), (652, 1000000000)], [], {'steamAppIDs': [243470], 'programs': [{'name': 'watch_dogs.exe'}]}),
+    'watch-dogs': (2, ['env.MADEIRA_EC_HOOK_TRACE = 0', 'env.MADEIRA_OPTIN_DLLS = dxdiagn,ddraw', 'env.MADEIRA_OPTIN_DLLS = dxdiagn,ddraw,wined3d',
+                       'env.MADEIRA_SELF_WRITE = 1', 'env.MADEIRA_X64_HOOK_ZONE = 1', 'env.WINE_D3D_CONFIG = renderer=no3d', 'gpu-card = amd-rx580'],
+                   [(0, 1000000000), (652, 695), (696, 1000000000), (652, 1000000000), (652, 1000000000), (696, 1000000000), (696, 1000000000)], [],   # v2: build 696, wined3d-optin
+                   {'steamAppIDs': [243470], 'programs': [{'name': 'watch_dogs.exe'}]}),
     'assassins-creed-black-flag-resynced': (1, ['env.MADEIRA_EC_HOOK_TRACE = 0', 'env.MADEIRA_X64_IMAGE_NOCOPY = 1', 'env.MADEIRA_OPTIN_DLLS = gameinput'], [(0, 1000000000), (0, 1000000000), (652, 1000000000)], [], {'steamAppIDs': [3751950], 'steamFolders': ["assassin's creed black flag resynced"], 'programs': [{'name': 'acblackflag.exe'}]}),
     'dragon-ball-fighterz': (2, ['env.MADEIRA_EC_HOOK_TRACE = 0', 'env.MADEIRA_OPTIN_DLLS = twinapi.appcore,msvcp_win', 'env.MADEIRA_X64_IMAGE_NOCOPY = 1'], [(0, 1000000000), (652, 1000000000), (576, 1000000000)], [], {'steamAppIDs': [678950], 'programs': [{'name': 'dbfighterz.exe'}, {'name': 'red-win64-shipping.exe'}]}),
 }

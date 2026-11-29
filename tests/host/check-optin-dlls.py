@@ -318,7 +318,8 @@ check('auto-tune has paradox-launcher-installer-msi: the five msi DLLs, only for
 check('its fixture proves it', '"paradox-launcher-installer-msi"' in (root / 'tests/fixtures/autotune/paradox-launcher-wiutil-qzb4qb-2026-11-08.expect').read_text())
 check('RecommendationsPolicy lets a downloaded list name the new libraries and combase',
       '["msvcp_win", "bluetoothapis", "gameinput", "ntdsapi", "mfplay", "avicap32", "coremessaging", "combase"].contains($0)' in policy
-      and 'or msvcp_win, bluetoothapis, gameinput, ntdsapi, mfplay, avicap32, coremessaging, combase, or dxcompiler, or mscms")' in policy)
+      and 'or msvcp_win, bluetoothapis, gameinput, ntdsapi, mfplay, avicap32, coremessaging, combase, or dxcompiler, or mscms, or wined3d")' in policy
+      and '$0 == "wined3d"' in policy)
 # the catalog note names them
 check('the catalog note names the libraries and combase', 'msvcp_win (DRAGON BALL FighterZ' in gen and 'combase is the second name BCD ships for every game' in gen)
 wf = (root / '.github/workflows/build-ipa.yml').read_text()

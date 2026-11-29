@@ -278,6 +278,14 @@ CMB=""
 if [ "${MADEIRA_COMBASE_BUILD:-1}" != 0 ] && [ -f "$R/wine/dlls/combase/apartment.c" ] && [ -f "$SHIP/combase.dll" ]; then
     CMB=combase
 fi
+# madeira-bcd (build 696): wined3d-optin.dll, a patched copy of a DLL that IS shipped. tools/patch-wine-wined3d-no3d-identity.py makes the
+# adapter without 3D (renderer=no3d) name the game's chosen card (MADEIRA_GPU_*) instead of vendor 0000: Watch_Dogs' systemdetection64.dll
+# reads the card through Direct3D 9, found none and the game read through NULL on Continue (iPad14,6, build 695). Ships NEXT TO the shipped
+# wined3d.dll, which stays byte for byte; only a game with wined3d in env.MADEIRA_OPTIN_DLLS runs it. MADEIRA_WINED3D_BUILD=0 skips it.
+W3D=""
+if [ "${MADEIRA_WINED3D_BUILD:-1}" != 0 ] && [ -f "$R/wine/dlls/wined3d/directx.c" ] && [ -f "$SHIP/wined3d.dll" ]; then
+    W3D=wined3d
+fi
 # madeira-bcd (build 663): kernel32-usd.dll, the tree's kernel32 with tools/patch-wine-kernel32-usd-direct.py: its GetTickCount and
 # GetTickCount64 read KUSER_SHARED_DATA where it really is, instead of at 0x7ffe0000 (below iOS's 4 GB floor every such read was a Mach
 # exception that the sub-floor service answered from the real page: RDR2 about 20,000 a second). Only from a kernel32 the pin left as it
@@ -301,7 +309,7 @@ ECC=""
 if [ "${MADEIRA_EC_CMD_BUILD:-1}" != 0 ] && [ -f "$R/wine/programs/cmd/wcmdmain.c" ] && [ ! -e "$SHIP/cmd.exe" ]; then
     targets="$targets programs/cmd/arm64ec-windows/cmd.exe"; ECC=cmd
 fi
-[ -n "$todo$OGL$XI$WGI$UCX$NTS$XSE$FBT$ZMP$WER$WTY$OPT$SDL$DCO$CMB$KUD$ECC" ] || { echo "nothing to build"; exit 0; }
+[ -n "$W3D$todo$OGL$XI$WGI$UCX$NTS$XSE$FBT$ZMP$WER$WTY$OPT$SDL$DCO$CMB$KUD$ECC" ] || { echo "nothing to build"; exit 0; }
 
 # The cached tree may have disabled winegstreamer because macOS has no
 # GStreamer headers. Only its real PE frontend is needed here; the iOS unix
@@ -666,6 +674,40 @@ PY
     fi
     git -C "$R/wine" checkout -- dlls/combase/apartment.c
     rm -f "$cb" "$B"/dlls/combase/arm64ec-windows/*.o
+fi
+# madeira-bcd: wined3d-optin.dll (see W3D above), from the restored tree, stripped, padded and verified like combase-optin.dll.
+if [ -n "$W3D" ]; then
+    w3="$B/dlls/wined3d/arm64ec-windows/wined3d.dll"
+    w3_tmp="$SHIP/wined3d-optin.dll.tmp"
+    if python3 "$R/tools/patch-wine-wined3d-no3d-identity.py" "$R/wine"; then
+        rm -f "$w3" "$B"/dlls/wined3d/arm64ec-windows/directx.o
+        make -C "$B" -j"$JOBS" dlls/wined3d/arm64ec-windows/wined3d.dll > "$B.wined3d.log" 2>&1
+        if [ -f "$w3" ] && cp "$w3" "$w3_tmp" && "$MINGW/arm64ec-w64-mingw32-strip" --strip-debug "$w3_tmp"; then
+            python3 - "$w3_tmp" <<'PY'
+import struct, sys
+p = sys.argv[1]; d = open(p, 'rb').read()
+pe = struct.unpack_from('<I', d, 0x3c)[0]
+target = struct.unpack_from('<I', d, pe + 24 + 56)[0] + 0x10000
+if len(d) < target:
+    open(p, 'ab').write(b'\0' * (target - len(d)))
+PY
+            if python3 "$R/tools/patch-wine-wined3d-no3d-identity.py" --verify "$w3_tmp" "$SHIP/wined3d.dll"; then
+                mv "$w3_tmp" "$SHIP/wined3d-optin.dll"
+                echo "::notice::wined3d-optin.dll (wined3d whose no3d adapter names the game's chosen card; linked as wined3d.dll only for a game with wined3d in env.MADEIRA_OPTIN_DLLS): built next to the shipped wined3d.dll"
+            else
+                rm -f "$w3_tmp"
+                echo "::warning::wined3d-optin.dll failed its check; not shipped (env.MADEIRA_OPTIN_DLLS = wined3d does nothing)"
+            fi
+        else
+            rm -f "$w3_tmp"
+            E=$(grep -m 6 "error" "$B.wined3d.log" | head -c 1200 | tr '\n' ' ')
+            echo "::warning::wined3d-optin.dll did not build; env.MADEIRA_OPTIN_DLLS = wined3d does nothing :: $E"
+        fi
+    else
+        echo "::warning::the wined3d no3d-identity patch did not apply; wined3d-optin.dll not shipped"
+    fi
+    git -C "$R/wine" checkout -- dlls/wined3d/directx.c
+    rm -f "$w3" "$B"/dlls/wined3d/arm64ec-windows/directx.o
 fi
 # madeira-bcd: ntdll-sync.dll (see NTS above), from the restored tree. First the
 # unpatched ntdll.dll, which must equal the shipped one apart from its time
