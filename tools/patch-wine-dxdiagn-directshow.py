@@ -82,10 +82,6 @@ EDITS = (
 }
 '''),
     # 2026-11-29 (Watch_Dogs): DXGI's adapter when Direct3D 9 has none (vendor 0: Wine's d3d9 under renderer=no3d)
-    ('''#include "d3d9.h"
-''', '''#include "d3d9.h"
-#include "dxgi.h"
-'''),
     ('''static HRESULT fill_display_information_d3d(IDxDiagContainerImpl_Container *node)
 {''', '''/* madeira-bcd: Wine's Direct3D 9 runs without a renderer here (renderer=no3d) and names no adapter
  * (vendor 0, no HAL caps, no video memory). The game's Direct3D is DXMT's, and its DXGI describes the
@@ -93,23 +89,35 @@ EDITS = (
 static const GUID madeira_IID_IDXGIFactory1 =
     {0x770aae78, 0xf26f, 0x4dba, {0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87}};
 
+/* the parts of dxgi.h used here, declared locally (dxgi.h is generated and not needed for three calls):
+ * IDXGIFactory1 slot 2 Release, slot 12 EnumAdapters1; IDXGIAdapter1 slot 2 Release, slot 10 GetDesc1 */
+typedef struct
+{
+    WCHAR Description[128];
+    UINT VendorId, DeviceId, SubSysId, Revision;
+    SIZE_T DedicatedVideoMemory, DedicatedSystemMemory, SharedSystemMemory;
+    LUID AdapterLuid;
+    UINT Flags;
+} madeira_DXGI_ADAPTER_DESC1;
+typedef struct { void **vtbl; } madeira_dxgi_object;
+#define MADEIRA_COM_SLOT(obj, n) (((madeira_dxgi_object *)(obj))->vtbl[n])
+
 static BOOL madeira_dxgi_identity(D3DADAPTER_IDENTIFIER9 *info, UINT64 *vram)
 {
     HRESULT (WINAPI *create)(REFIID, void **);
-    IDXGIFactory1 *factory = NULL;
-    IDXGIAdapter1 *adapter = NULL;
-    DXGI_ADAPTER_DESC1 desc;
+    void *factory = NULL, *adapter = NULL;
+    madeira_DXGI_ADAPTER_DESC1 desc;
     HMODULE dxgi;
     BOOL ok = FALSE;
 
     if (!(dxgi = LoadLibraryW(L"dxgi.dll")))
         return FALSE;
     create = (void *)GetProcAddress(dxgi, "CreateDXGIFactory1");
-    if (create && SUCCEEDED(create(&madeira_IID_IDXGIFactory1, (void **)&factory)))
+    if (create && SUCCEEDED(create(&madeira_IID_IDXGIFactory1, &factory)))
     {
-        if (SUCCEEDED(IDXGIFactory1_EnumAdapters1(factory, 0, &adapter)))
+        if (SUCCEEDED(((HRESULT (WINAPI *)(void *, UINT, void **))MADEIRA_COM_SLOT(factory, 12))(factory, 0, &adapter)))
         {
-            if (SUCCEEDED(IDXGIAdapter1_GetDesc1(adapter, &desc)) && desc.VendorId)
+            if (SUCCEEDED(((HRESULT (WINAPI *)(void *, madeira_DXGI_ADAPTER_DESC1 *))MADEIRA_COM_SLOT(adapter, 10))(adapter, &desc)) && desc.VendorId)
             {
                 WideCharToMultiByte(CP_ACP, 0, desc.Description, -1, info->Description,
                                     sizeof(info->Description), NULL, NULL);
@@ -121,12 +129,12 @@ static BOOL madeira_dxgi_identity(D3DADAPTER_IDENTIFIER9 *info, UINT64 *vram)
                 *vram = desc.DedicatedVideoMemory;
                 ok = TRUE;
                 ERR("[dxdiagn] madeira-bcd: Direct3D 9 names no adapter; DxDiag reports DXGI's %s %04x:%04x, %u MB "
-                    "(dxdiagn-dxgi-v1)\n", debugstr_a(info->Description), desc.VendorId, desc.DeviceId,
+                    "(dxdiagn-dxgi-v1)\\n", debugstr_a(info->Description), desc.VendorId, desc.DeviceId,
                     (unsigned)(desc.DedicatedVideoMemory >> 20));
             }
-            IDXGIAdapter1_Release(adapter);
+            ((ULONG (WINAPI *)(void *))MADEIRA_COM_SLOT(adapter, 2))(adapter);
         }
-        IDXGIFactory1_Release(factory);
+        ((ULONG (WINAPI *)(void *))MADEIRA_COM_SLOT(factory, 2))(factory);
     }
     FreeLibrary(dxgi);
     return ok;

@@ -889,6 +889,8 @@ PY
         echo "::notice::$d-optin.dll (Wine's $d.dll, linked as $d.dll only for a game with $d in env.MADEIRA_OPTIN_DLLS): built"
     else
         echo "::warning::$d-optin.dll did not build; env.MADEIRA_OPTIN_DLLS = $d does nothing"
+        E=$(grep -E "dlls/$d/.*(error|Error)" "$B.build.log" 2>/dev/null | head -6 | cut -c1-300 | python3 -c "import sys; print('%0A'.join(sys.stdin.read().splitlines()))")
+        [ -n "$E" ] && echo "::warning::$d-optin.dll errors :: $E"
     fi
 done
 if [ -n "$ECC" ]; then
