@@ -615,6 +615,27 @@ static bool bcd_gpu_samples_bc(void)
         if (@available(iOS 16.4, *)) {
             id<MTLDevice> device = MTLCreateSystemDefaultDevice();
             yes = device && device.supportsBCTextureCompression;
+        } else {
+            /* iOS 16 port, dxmt patch 0021: below iOS 16.4 DXMT tests BC sampling on the GPU once per device model and OS
+             * build and writes "<hw.machine>/<kern.osversion> yes|no" to Caches/bcd-bc-native-probe.txt. Read the same
+             * answer, so a game that passed that test is not given the RGBA8-only half-size path (d3d11-src.dll). */
+            const char *force = getenv("MADEIRA_BC_NATIVE");
+            NSString *dir = [NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES) firstObject];
+            if (force && force[0] == '1') {
+                id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+                yes = device && [device respondsToSelector:@selector(supportsBCTextureCompression)] &&
+                      [device supportsBCTextureCompression];
+            } else if (!(force && force[0] == '0') && dir) {
+                char machine[64] = "?", build[64] = "?", key[160];
+                size_t len = sizeof machine;
+                sysctlbyname("hw.machine", machine, &len, NULL, 0);
+                len = sizeof build;
+                sysctlbyname("kern.osversion", build, &len, NULL, 0);
+                snprintf(key, sizeof key, "%s/%s yes", machine, build);
+                NSString *path = [dir stringByAppendingPathComponent:@"bcd-bc-native-probe.txt"];
+                NSString *line = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+                yes = line && [line hasPrefix:[NSString stringWithUTF8String:key]];
+            }
         }
         answer = yes ? 1 : 0;
     }
