@@ -43,6 +43,7 @@ NOTICE_ANCHOR = '#include "dxdiag_private.h"\n'
 NOTICE = '''/*
  * Modified by BCD, 2026-11-05 (tools/patch-wine-dxdiagn-directshow.py): the DirectShow filters section stays
  * empty when DirectShow's device enumerator is missing, instead of failing IDxDiagProvider::Initialize.
+ * 2026-11-29: when Direct3D 9 names no adapter (vendor 0), the display device is DXGI's first adapter.
  * Everything else in this file is as Wine's; this file stays under the license above.
  */
 
@@ -79,6 +80,77 @@ EDITS = (
     }
     return hr;
 }
+'''),
+    # 2026-11-29 (Watch_Dogs): DXGI's adapter when Direct3D 9 has none (vendor 0: Wine's d3d9 under renderer=no3d)
+    ('''#include "d3d9.h"
+''', '''#include "d3d9.h"
+#include "dxgi.h"
+'''),
+    ('''static HRESULT fill_display_information_d3d(IDxDiagContainerImpl_Container *node)
+{''', '''/* madeira-bcd: Wine's Direct3D 9 runs without a renderer here (renderer=no3d) and names no adapter
+ * (vendor 0, no HAL caps, no video memory). The game's Direct3D is DXMT's, and its DXGI describes the
+ * adapter the game actually gets (the card of "Look like this GPU"), so DxDiag reports that one. */
+static const GUID madeira_IID_IDXGIFactory1 =
+    {0x770aae78, 0xf26f, 0x4dba, {0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87}};
+
+static BOOL madeira_dxgi_identity(D3DADAPTER_IDENTIFIER9 *info, UINT64 *vram)
+{
+    HRESULT (WINAPI *create)(REFIID, void **);
+    IDXGIFactory1 *factory = NULL;
+    IDXGIAdapter1 *adapter = NULL;
+    DXGI_ADAPTER_DESC1 desc;
+    HMODULE dxgi;
+    BOOL ok = FALSE;
+
+    if (!(dxgi = LoadLibraryW(L"dxgi.dll")))
+        return FALSE;
+    create = (void *)GetProcAddress(dxgi, "CreateDXGIFactory1");
+    if (create && SUCCEEDED(create(&madeira_IID_IDXGIFactory1, (void **)&factory)))
+    {
+        if (SUCCEEDED(IDXGIFactory1_EnumAdapters1(factory, 0, &adapter)))
+        {
+            if (SUCCEEDED(IDXGIAdapter1_GetDesc1(adapter, &desc)) && desc.VendorId)
+            {
+                WideCharToMultiByte(CP_ACP, 0, desc.Description, -1, info->Description,
+                                    sizeof(info->Description), NULL, NULL);
+                info->Description[sizeof(info->Description) - 1] = 0;
+                info->VendorId = desc.VendorId;
+                info->DeviceId = desc.DeviceId;
+                info->SubSysId = desc.SubSysId;
+                info->Revision = desc.Revision;
+                *vram = desc.DedicatedVideoMemory;
+                ok = TRUE;
+                ERR("[dxdiagn] madeira-bcd: Direct3D 9 names no adapter; DxDiag reports DXGI's %s %04x:%04x, %u MB "
+                    "(dxdiagn-dxgi-v1)\n", debugstr_a(info->Description), desc.VendorId, desc.DeviceId,
+                    (unsigned)(desc.DedicatedVideoMemory >> 20));
+            }
+            IDXGIAdapter1_Release(adapter);
+        }
+        IDXGIFactory1_Release(factory);
+    }
+    FreeLibrary(dxgi);
+    return ok;
+}
+
+static HRESULT fill_display_information_d3d(IDxDiagContainerImpl_Container *node)
+{'''),
+    ('''        BOOL hardware_accel;
+''', '''        BOOL hardware_accel;
+        BOOL madeira_from_dxgi = FALSE;
+        UINT64 madeira_vram = 0;
+'''),
+    ('''        hr = IDirect3D9_GetAdapterIdentifier(pDirect3D9, index, 0, &adapter_info);
+''', '''        hr = IDirect3D9_GetAdapterIdentifier(pDirect3D9, index, 0, &adapter_info);
+        if (SUCCEEDED(hr) && !adapter_info.VendorId)
+            madeira_from_dxgi = madeira_dxgi_identity(&adapter_info, &madeira_vram);
+'''),
+    ('''            WARN("get_texture_memory helper failed\\n");
+''', '''            WARN("get_texture_memory helper failed\\n");
+        if (madeira_from_dxgi && madeira_vram)
+            available_mem = madeira_vram > 0xffffffffu ? 0xffffffffu : (DWORD)madeira_vram;
+'''),
+    ('''        hardware_accel = SUCCEEDED(hr);
+''', '''        hardware_accel = SUCCEEDED(hr) || madeira_from_dxgi;
 '''),
     # the marker, before the function that names it
     ('''static HRESULT build_directshowfilters_tree(IDxDiagContainerImpl_Container *node)
