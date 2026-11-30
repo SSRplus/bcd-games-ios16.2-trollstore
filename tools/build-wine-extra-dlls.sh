@@ -218,6 +218,7 @@ fi
 # failed)" and the game read a null result. Wine's dxdiagn imports ddraw (opt-in, above), d3d9, dsound, version, ole32, oleaut32,
 # user32 and advapi32: a game lists both, "dxdiagn,ddraw". Many programs ask for the provider and go on without it, hence opt-in.
 # Built with tools/patch-wine-dxdiagn-directshow.py (below): without devenum.dll, Initialize failed on the DirectShow section.
+# And tools/patch-wine-dxdiagn-container.py: sections and properties found by an exact compare, not lstrcmpW (Watch_Dogs).
 # Round 2026-11-11 (build 652), seven more libraries a 64-bit program imports that only the 32-bit set has, each the c0000135 loader failure of
 # a tester's log, each opt-in because a program that loads one optionally today keeps running without it:
 # msvcp_win (agent G3 S5; DRAGON BALL FighterZ EWFEK0, build 634): GameChat2.dll (the Xbox Game Chat library) imports msvcp_win.dll. Wine's is
@@ -384,7 +385,7 @@ fi
 DXD=""
 case " $OPT " in *" dxdiagn "*) DXD=dxdiagn ;; esac
 if [ -n "$DXD" ]; then
-    if python3 "$R/tools/patch-wine-dxdiagn-directshow.py" "$R/wine"; then
+    if python3 "$R/tools/patch-wine-dxdiagn-directshow.py" "$R/wine" && python3 "$R/tools/patch-wine-dxdiagn-container.py" "$R/wine"; then
         rm -f "$B/dlls/dxdiagn/arm64ec-windows/dxdiagn.dll" "$B"/dlls/dxdiagn/arm64ec-windows/*.o
     else
         echo "::warning::dxdiagn DirectShow patch did not apply; dxdiagn-optin.dll not shipped"
@@ -398,7 +399,7 @@ git -C "$R/wine" checkout -- dlls/msvcrt/main.c dlls/xinput1_3/main.c dlls/d2d1/
     dlls/windows.gaming.input/provider.c dlls/windows.gaming.input/main.c
 for d in $undelayed; do git -C "$R/wine" checkout -- "dlls/$d/Makefile.in"; done
 [ -n "$MFA" ] && git -C "$R/wine" checkout -- dlls/mfsrcsnk/media_source.c
-[ -n "$DXD" ] && git -C "$R/wine" checkout -- dlls/dxdiagn/provider.c
+[ -n "$DXD" ] && git -C "$R/wine" checkout -- dlls/dxdiagn/provider.c dlls/dxdiagn/container.c
 [ -n "$undelayed" ] && echo "::notice::delay imports linked as plain imports:$undelayed"
 # madeira-bcd: ucrtbase-x64math.dll (see UCX above), from the restored tree:
 # msvcrt/main.c no longer carries the data-sync patch, so the DLL differs from a
@@ -909,8 +910,8 @@ if [ -n "$MFA" ]; then
 fi
 if [ -n "$DXD" ]; then
     f="$B/dlls/dxdiagn/arm64ec-windows/dxdiagn.dll"
-    if [ -f "$f" ] && ! python3 "$R/tools/patch-wine-dxdiagn-directshow.py" --verify "$f"; then
-        echo "::warning::dxdiagn.dll failed its check (no DirectShow patch); not shipped"
+    if [ -f "$f" ] && ! { python3 "$R/tools/patch-wine-dxdiagn-directshow.py" --verify "$f" && python3 "$R/tools/patch-wine-dxdiagn-container.py" --verify "$f"; }; then
+        echo "::warning::dxdiagn.dll failed its check (no DirectShow or container patch); not shipped"
         rm -f "$f"
     fi
 fi
