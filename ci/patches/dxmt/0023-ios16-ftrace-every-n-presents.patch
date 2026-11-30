@@ -1,0 +1,37 @@
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index eee7153..2241267 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -5118,7 +5118,22 @@ static void cap_maybe(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
+     fprintf(stderr, "[ftrace] f%u END at present #%u (%u render passes)\n", g_ft_frame, frame, g_ft_pass);
+     g_ft_on = 0;
+   }
+-  if (frame == 299 || frame == 899) {
++  /* madeira-bcd 0023: MADEIRA_FTRACE_EVERY=N also traces the frame after
++   * every N-th present, at most 8 times, so a frame in gameplay (not only the
++   * boot screens at 300 and 900) is traced and its passes saved. */
++  static int ft_every = -1;
++  static unsigned ft_every_n;
++  if (ft_every < 0) {
++    const char *v = getenv("MADEIRA_FTRACE_EVERY");
++    ft_every = v ? atoi(v) : 0;
++    if (ft_every < 0) ft_every = 0;
++    if (ft_every)
++      fprintf(stderr, "[ftrace] madeira-bcd 0023 MADEIRA_FTRACE_EVERY=%d: the frame after every %d-th present is traced (8 at most)\n",
++              ft_every, ft_every);
++  }
++  const int ft_periodic = ft_every > 0 && frame % (unsigned)ft_every == (unsigned)ft_every - 1 && ft_every_n < 8;
++  if (ft_periodic) ft_every_n++;
++  if (frame == 299 || frame == 899 || ft_periodic) {
+     g_ft_frame = frame + 1;
+     g_ft_pass = 0;
+     g_ft_enc = 0;
+@@ -5126,7 +5141,7 @@ static void cap_maybe(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
+     fprintf(stderr, "[ftrace] f%u BEGIN (after present #%u)\n", g_ft_frame, frame);
+     g_ft_on = 1;
+   }
+-  if (frame != 120 && frame != 400 && frame != 900) return;
++  if (frame != 120 && frame != 400 && frame != 900 && !(ft_every > 0 && frame % (unsigned)ft_every == 0 && ft_every_n && frame / (unsigned)ft_every <= 8)) return;
+   @autoreleasepool {
+     CAMetalLayer *layer = drawable.layer;
+     fprintf(stderr, "[frame-cap] #%u layer bounds=%.0fx%.0f drawableSize=%.0fx%.0f opaque=%d hidden=%d opacity=%.2f "
