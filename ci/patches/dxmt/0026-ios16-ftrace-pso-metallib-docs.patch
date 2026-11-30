@@ -1,0 +1,127 @@
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 60b2311..11742b8 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -1585,6 +1585,43 @@ _MTLDevice_minimumLinearTextureAlignmentForPixelFormat(void *obj) {
+   return STATUS_SUCCESS;
+ }
+ 
++static char kMadeiraLibDataKey;
++
++static void ft_save_metallib_fn(id<MTLFunction> fn) {
++  if (!fn) return;
++  NSData *d = objc_getAssociatedObject(fn, &kMadeiraLibDataKey);
++  if (!d || !d.length) return;
++  const char *nm = fn.name.UTF8String;
++  if (!nm || !nm[0]) return;
++  static int dumped = 0;
++  if (dumped >= 128) return;
++  NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
++  if (!docs) return;
++  NSString *path = [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"bcd-pso-%s.metallib", nm]];
++  if (access(path.fileSystemRepresentation, F_OK) == 0) return;
++  FILE *f = fopen(path.fileSystemRepresentation, "wb");
++  if (f) {
++    fwrite(d.bytes, 1, d.length, f);
++    fclose(f);
++    dumped++;
++    fprintf(stderr, "[pso-map] saved %s (%lu bytes)\n", path.fileSystemRepresentation, (unsigned long)d.length);
++  }
++}
++
++static void ft_dump_pso_metallib(obj_handle_t pso, MTLRenderPipelineDescriptor *descriptor) {
++  if (!pso || !getenv("MADEIRA_FTRACE_EVERY")) return;
++  if (descriptor.colorAttachments[0].pixelFormat != MTLPixelFormatRGBA16Float) return;
++  if (descriptor.colorAttachments[1].pixelFormat != MTLPixelFormatInvalid) return;
++  fprintf(stderr, "[pso-map] pso=%p ps=%s vs=%s depth=%lu blend0=%d\n",
++          (void *)(uintptr_t)pso,
++          descriptor.fragmentFunction.name.UTF8String ?: "none",
++          descriptor.vertexFunction.name.UTF8String ?: "none",
++          (unsigned long)descriptor.depthAttachmentPixelFormat,
++          (int)descriptor.colorAttachments[0].isBlendingEnabled);
++  ft_save_metallib_fn(descriptor.fragmentFunction);
++  ft_save_metallib_fn(descriptor.vertexFunction);
++}
++
+ static NTSTATUS
+ _MTLDevice_newLibrary(void *obj) {
+   struct unixcall_mtldevice_newlibrary *params = obj;
+@@ -1624,6 +1661,15 @@ _MTLDevice_newLibrary(void *obj) {
+   NSError *err = NULL;
+   params->ret_library = (obj_handle_t)[device newLibraryWithData:(dispatch_data_t)params->data error:&err];
+   params->ret_error = (obj_handle_t)err;
++  if (params->ret_library && params->data && getenv("MADEIRA_FTRACE_EVERY")) {
++    const void *bytes = NULL; size_t len = 0;
++    dispatch_data_t flat = dispatch_data_create_map((dispatch_data_t)params->data, &bytes, &len);
++    if (flat && bytes && len) {
++      NSData *d = [NSData dataWithBytes:bytes length:len];
++      objc_setAssociatedObject((id)params->ret_library, &kMadeiraLibDataKey, d, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++    }
++    if (flat) dispatch_release(flat);
++  }
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -1651,6 +1697,10 @@ _MTLLibrary_newFunction(void *obj) {
+   id<MTLLibrary> library = (id<MTLLibrary>)params->handle;
+   NSString *name = [[NSString alloc] initWithCString:(char *)params->arg encoding:NSUTF8StringEncoding];
+   params->ret = (obj_handle_t)[library newFunctionWithName:name];
++  if (params->ret) {
++    id d = objc_getAssociatedObject(library, &kMadeiraLibDataKey);
++    if (d) objc_setAssociatedObject((id)params->ret, &kMadeiraLibDataKey, d, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++  }
+   [name release];
+   return STATUS_SUCCESS;
+ }
+@@ -2686,6 +2736,7 @@ _MTLDevice_newRenderPipelineState(void *obj) {
+   }
+   if (err && !params->ret_pso)   /* Madeira iOS 16: [pso-probe] */
+     wmt_pso_probe((id<MTLDevice>)params->device, descriptor);
++  ft_dump_pso_metallib(params->ret_pso, descriptor);
+   params->ret_error = (obj_handle_t)err;
+   if (!err && info->binary_archive_for_serialization) {
+     [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addRenderPipelineFunctionsWithDescriptor:descriptor
+@@ -2819,6 +2870,7 @@ _MTLDevice_newRenderPipelineStateVD(void *obj) {
+   }
+   if (err && !params->ret_pso)   /* Madeira iOS 16: [pso-probe] */
+     wmt_pso_probe((id<MTLDevice>)params->device, descriptor);
++  ft_dump_pso_metallib(params->ret_pso, descriptor);
+   params->ret_error = (obj_handle_t)err;
+   if (!err && info->binary_archive_for_serialization) {
+     [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addRenderPipelineFunctionsWithDescriptor:descriptor
+@@ -3899,10 +3951,22 @@ static void ft_log_draw(const char *what, const struct wmtcmd_base *cmd, int pso
+   }
+   if (g_ft_draws == 0 && g_ft_color0 && g_ft_color0.width >= 640 && g_ft_color0.pixelFormat == MTLPixelFormatRGBA16Float) {
+     id<MTLBuffer> fb = g_ft_fbuf[30];
+-    if (fb && fb.storageMode != MTLStorageModePrivate && g_ft_foff[30] + 128 <= fb.length) {
++    if (fb && fb.storageMode != MTLStorageModePrivate && g_ft_foff[30] + 8 <= fb.length) {
++      int cnt = (int)((fb.length - g_ft_foff[30]) / 8);
++      if (cnt > 48) cnt = 48;
+       const uint64_t *r = (const uint64_t *)((const uint8_t *)fb.contents + g_ft_foff[30]);
+       fprintf(stderr, " fbuf30=[");
+-      for (int i = 0; i < 16; i++)
++      for (int i = 0; i < cnt; i++)
++        fprintf(stderr, "%s%#llx", i ? "," : "", (unsigned long long)r[i]);
++      fprintf(stderr, "]");
++    }
++    id<MTLBuffer> fb29 = g_ft_fbuf[29];
++    if (fb29 && fb29.storageMode != MTLStorageModePrivate && g_ft_foff[29] + 8 <= fb29.length) {
++      int cnt = (int)((fb29.length - g_ft_foff[29]) / 8);
++      if (cnt > 8) cnt = 8;
++      const uint64_t *r = (const uint64_t *)((const uint8_t *)fb29.contents + g_ft_foff[29]);
++      fprintf(stderr, " fbuf29=[");
++      for (int i = 0; i < cnt; i++)
+         fprintf(stderr, "%s%#llx", i ? "," : "", (unsigned long long)r[i]);
+       fprintf(stderr, "]");
+     }
+@@ -7007,6 +7071,10 @@ _MTLLibrary_newFunctionWithConstants(void *obj) {
+ 
+   params->ret = (obj_handle_t)[library newFunctionWithName:name constantValues:values error:&err];
+   params->ret_error = (obj_handle_t)err;
++  if (params->ret) {
++    id d = objc_getAssociatedObject(library, &kMadeiraLibDataKey);
++    if (d) objc_setAssociatedObject((id)params->ret, &kMadeiraLibDataKey, d, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++  }
+   [name release];
+   [values release];
+   return STATUS_SUCCESS;
