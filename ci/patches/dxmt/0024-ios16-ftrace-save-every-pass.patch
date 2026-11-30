@@ -1,0 +1,40 @@
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 2241267..e6c57b6 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -3591,6 +3591,8 @@ wmt_render_cmd_is_draw(uint32_t type) {
+  * its average and lit share logged when the command buffer completes. That
+  * says which pass first produces black, and why. */
+ static unsigned g_ft_pass, g_ft_frame;
++/* madeira-bcd 0024: the frame whose every pass (>=256 wide) is saved as a PPM. */
++static unsigned g_ft_save_all_frame;
+ static id<MTLCommandBuffer> g_ft_cb;
+ static uint64_t g_ft_enc;
+ static id<MTLTexture> g_ft_color0;
+@@ -3694,7 +3696,7 @@ static void ft_readback(id<MTLCommandBuffer> cb, id<MTLTexture> t, id<MTLFence>
+   int hdr = kind == 1 || kind == 2 || kind == 4;
+   /* 3D targets (UE's colour-grading LUT, translucency volumes): every slice, side by side.
+    * Full-size HDR scene colour: every second pixel. */
+-  int save = is3d || (kind == 4 && w >= 640);
++  int save = is3d || (kind == 4 && w >= 640) || (g_ft_save_all_frame && frame == g_ft_save_all_frame && w >= 256);
+   [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+    @autoreleasepool {
+     const uint8_t *px = buf.contents;
+@@ -5132,7 +5134,16 @@ static void cap_maybe(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
+               ft_every, ft_every);
+   }
+   const int ft_periodic = ft_every > 0 && frame % (unsigned)ft_every == (unsigned)ft_every - 1 && ft_every_n < 8;
+-  if (ft_periodic) ft_every_n++;
++  if (ft_periodic) {
++    ft_every_n++;
++    /* madeira-bcd 0024: the 5th and 8th periodic traces (in gameplay by then)
++     * also save every pass as a picture, so the pass that loses the lit scene shows. */
++    if (ft_every_n == 5 || ft_every_n == 8) {
++      g_ft_save_all_frame = frame + 1;
++      fprintf(stderr, "[ftrace] madeira-bcd 0024 f%u: every pass >=256 wide is saved as bcd-ftrace-f%u-passNN-*.ppm\n",
++              frame + 1, frame + 1);
++    }
++  }
+   if (frame == 299 || frame == 899 || ft_periodic) {
+     g_ft_frame = frame + 1;
+     g_ft_pass = 0;
