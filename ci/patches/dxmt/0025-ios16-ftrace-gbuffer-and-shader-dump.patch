@@ -1,0 +1,303 @@
+diff --git a/src/d3d11/d3d11_pipeline.cpp b/src/d3d11/d3d11_pipeline.cpp
+index ae40eb5..72de459 100644
+--- a/src/d3d11/d3d11_pipeline.cpp
++++ b/src/d3d11/d3d11_pipeline.cpp
+@@ -111,6 +111,19 @@ public:
+       return this;
+     }
+ 
++    if (num_rtvs == 1 && rtv_formats[0] == WMTPixelFormatRGBA16Float &&
++        (depth_stencil_format == WMTPixelFormatDepth32Float_Stencil8 ||
++         depth_stencil_format == WMTPixelFormatDepth32Float)) {
++      ERR("[pso-map] pso=", (void *)(uintptr_t)state_.handle, " ps=",
++          PixelShader ? PixelShader->GetFuncName() : "none", " vs=", VertexShader->GetFuncName());
++      static std::atomic<int> dumped_hdr{0};
++      if (dumped_hdr++ < 64) {
++        VertexShader->DumpLibrary();
++        if (PixelShader)
++          PixelShader->DumpLibrary();
++      }
++    }
++
+     TRACE("Compiled 1 PSO");
+ 
+     return this;
+diff --git a/src/d3d11/d3d11_shader.cpp b/src/d3d11/d3d11_shader.cpp
+index bdb8a86..c74e0bb 100644
+--- a/src/d3d11/d3d11_shader.cpp
++++ b/src/d3d11/d3d11_shader.cpp
+@@ -96,11 +96,23 @@ public:
+ 
+   void SetIsDone(bool state) { ready_.store(state); }
+ 
++  const char *GetFuncName() final { return func_name.c_str(); }
++
+   void DumpLibrary() final {
++#if defined(_WIN64)
++    if (library_bytes_.empty()) {
++      SM50_COMPILED_BITCODE bitcode;
++      sm50_bitcode_t compile_result = proc(func_name.c_str(), &sm50_common);
++      if (compile_result) {
++        SM50GetCompiledBitcode(compile_result, &bitcode);
++        library_bytes_.assign((const char *)bitcode.Data, (const char *)bitcode.Data + bitcode.Size);
++        SM50DestroyBitcode(compile_result);
++      }
++    }
++#endif
+     if (library_bytes_.empty())
+       return;
+-    CreateDirectoryA("C:\\dxmt-failed", nullptr);
+-    std::string path = "C:\\dxmt-failed\\" + func_name + ".metallib";
++    std::string path = "bcd-pso-" + func_name + ".metallib";
+     FILE *f = fopen(path.c_str(), "wb");
+     if (!f)
+       return;
+diff --git a/src/d3d11/d3d11_shader.hpp b/src/d3d11/d3d11_shader.hpp
+index 97cd63b..5a6c0bf 100644
+--- a/src/d3d11/d3d11_shader.hpp
++++ b/src/d3d11/d3d11_shader.hpp
+@@ -203,6 +203,7 @@ public:
+   /* Madeira iOS 16: write this variant's metallib to C:\dxmt-failed\ (PSO
+    * compile failures). No-op when the library came from the shader cache. */
+   virtual void DumpLibrary() {}
++  virtual const char *GetFuncName() { return ""; }
+ };
+ 
+ class Shader {
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index e6c57b6..60b2311 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -3595,13 +3595,14 @@ static unsigned g_ft_pass, g_ft_frame;
+ static unsigned g_ft_save_all_frame;
+ static id<MTLCommandBuffer> g_ft_cb;
+ static uint64_t g_ft_enc;
+-static id<MTLTexture> g_ft_color0;
++static id<MTLTexture> g_ft_color0, g_ft_color1, g_ft_color2, g_ft_depth;
+ static unsigned g_ft_draws, g_ft_skipped, g_ft_psos, g_ft_nullpso, g_ft_logged;
+ static struct WMTViewport g_ft_vp;
+ static struct WMTScissorRect g_ft_sc;
+ static int g_ft_have_vp, g_ft_have_sc, g_ft_cull = -1;
+-static id<MTLBuffer> g_ft_vbuf[32];
+-static uint64_t g_ft_voff[32];
++static id<MTLBuffer> g_ft_vbuf[32], g_ft_fbuf[32];
++static uint64_t g_ft_voff[32], g_ft_foff[32];
++static obj_handle_t g_ft_pso;
+ 
+ static float ft_half(uint16_t h) {
+   uint32_t s = (h >> 15) & 1, e = (h >> 10) & 31, m = h & 1023;
+@@ -3657,13 +3658,14 @@ static void ft_save_ppm(const char *name, NSUInteger w, NSUInteger h, const floa
+   fprintf(stderr, "[ftrace] saved %s\n", path.fileSystemRepresentation);
+ }
+ 
+-static void ft_readback(id<MTLCommandBuffer> cb, id<MTLTexture> t, id<MTLFence> fence, unsigned frame, unsigned pass) {
++static void ft_readback(id<MTLCommandBuffer> cb, id<MTLTexture> t, id<MTLFence> fence, unsigned frame, unsigned pass, const char *tag) {
+   if (!t) return;
+   int is3d = t.textureType == MTLTextureType3D;
+   if (t.sampleCount > 1 || t.storageMode == MTLStorageModeMemoryless || t.isFramebufferOnly ||
+       (t.textureType != MTLTextureType2D && t.textureType != MTLTextureType2DArray && !is3d)) {
+-    fprintf(stderr, "[ftrace] f%u pass %u: color0 not copyable (samples=%lu storage=%lu type=%lu)\n", frame, pass,
+-            (unsigned long)t.sampleCount, (unsigned long)t.storageMode, (unsigned long)t.textureType);
++    if (!tag[0])
++      fprintf(stderr, "[ftrace] f%u pass %u: color0 not copyable (samples=%lu storage=%lu type=%lu)\n", frame, pass,
++              (unsigned long)t.sampleCount, (unsigned long)t.storageMode, (unsigned long)t.textureType);
+     return;
+   }
+   MTLPixelFormat fmt = t.pixelFormat;
+@@ -3681,7 +3683,8 @@ static void ft_readback(id<MTLCommandBuffer> cb, id<MTLTexture> t, id<MTLFence>
+   case MTLPixelFormatRGBA32Float: bpp = 16; kind = 2; break;
+   case MTLPixelFormatR32Float: bpp = 4; ch = 1; kind = 2; break;
+   default:
+-    fprintf(stderr, "[ftrace] f%u pass %u: color0 format %lu not decoded\n", frame, pass, (unsigned long)fmt);
++    if (!tag[0])
++      fprintf(stderr, "[ftrace] f%u pass %u: color0 format %lu not decoded\n", frame, pass, (unsigned long)fmt);
+     return;
+   }
+   NSUInteger w = t.width, h = t.height, d = is3d ? t.depth : 1, bpr = w * bpp, bpi = bpr * h;
+@@ -3696,7 +3699,7 @@ static void ft_readback(id<MTLCommandBuffer> cb, id<MTLTexture> t, id<MTLFence>
+   int hdr = kind == 1 || kind == 2 || kind == 4;
+   /* 3D targets (UE's colour-grading LUT, translucency volumes): every slice, side by side.
+    * Full-size HDR scene colour: every second pixel. */
+-  int save = is3d || (kind == 4 && w >= 640) || (g_ft_save_all_frame && frame == g_ft_save_all_frame && w >= 256);
++  int save = is3d || (kind == 4 && w >= 640) || (g_ft_save_all_frame && frame == g_ft_save_all_frame && w >= (tag[0] ? 640u : 256u));
+   [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+    @autoreleasepool {
+     const uint8_t *px = buf.contents;
+@@ -3732,14 +3735,14 @@ static void ft_readback(id<MTLCommandBuffer> cb, id<MTLTexture> t, id<MTLFence>
+       }
+     }
+     double n = (double)(w * h * d);
+-    fprintf(stderr, "[ftrace] f%u pass %u OUTPUT %lux%lux%lu fmt=%lu: avg r=%.3f g=%.3f b=%.3f a=%.3f max r=%.3f g=%.3f b=%.3f a=%.3f "
++    fprintf(stderr, "[ftrace] f%u pass %u OUTPUT%s %lux%lux%lu fmt=%lu: avg r=%.3f g=%.3f b=%.3f a=%.3f max r=%.3f g=%.3f b=%.3f a=%.3f "
+                     "lit=%.1f%% nonzero=%.1f%% cmdbuf status=%ld error=%s\n",
+-            frame, pass, (unsigned long)w, (unsigned long)h, (unsigned long)d, (unsigned long)fmt, sum[0] / n, sum[1] / n,
++            frame, pass, tag, (unsigned long)w, (unsigned long)h, (unsigned long)d, (unsigned long)fmt, sum[0] / n, sum[1] / n,
+             sum[2] / n, sum[3] / n, mx[0], mx[1], mx[2], mx[3], 100.0 * lit / n, 100.0 * nonzero / n, (long)done.status,
+             done.error ? done.error.localizedDescription.UTF8String : "none");
+     if (img) {
+       char name[96];
+-      snprintf(name, sizeof name, "bcd-ftrace-f%u-pass%02u-fmt%lu%s.ppm", frame, pass, (unsigned long)fmt, is3d ? "-3d" : "");
++      snprintf(name, sizeof name, "bcd-ftrace-f%u-pass%02u%s-fmt%lu%s.ppm", frame, pass, tag, (unsigned long)fmt, is3d ? "-3d" : "");
+       ft_save_ppm(name, ow, oh, img, hdr && !is3d);
+       free(img);
+     }
+@@ -3748,11 +3751,73 @@ static void ft_readback(id<MTLCommandBuffer> cb, id<MTLTexture> t, id<MTLFence>
+   }];
+ }
+ 
++static void ft_readback_depth(id<MTLCommandBuffer> cb, id<MTLTexture> t, id<MTLFence> fence, unsigned frame, unsigned pass) {
++  if (!t || t.sampleCount > 1 || t.storageMode == MTLStorageModeMemoryless || t.isFramebufferOnly ||
++      t.textureType != MTLTextureType2D || t.width < 640)
++    return;
++  MTLPixelFormat fmt = t.pixelFormat;
++  if (fmt != MTLPixelFormatDepth32Float && fmt != MTLPixelFormatDepth32Float_Stencil8)
++    return;
++  NSUInteger w = t.width, h = t.height, bpr = w * 4;
++  id<MTLBuffer> buf = [cb.device newBufferWithLength:bpr * h options:MTLResourceStorageModeShared];
++  if (!buf) return;
++  MTLBlitOption opt = (fmt == MTLPixelFormatDepth32Float_Stencil8) ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone;
++  id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
++  if (fence) [blit waitForFence:fence];
++  [blit copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
++             sourceSize:MTLSizeMake(w, h, 1) toBuffer:buf destinationOffset:0
++    destinationBytesPerRow:bpr destinationBytesPerImage:bpr * h options:opt];
++  [blit endEncoding];
++  [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
++   @autoreleasepool {
++    const float *px = (const float *)buf.contents;
++    double sum = 0, mn = 1e9, mx = -1e9;
++    unsigned long at1 = 0, at0 = 0, nan = 0;
++    NSUInteger step = 2, ow = w / step, oh = h / step;
++    float *img = calloc(ow * oh * 3, sizeof(float));
++    for (NSUInteger y = 0; y < h; y++) {
++      for (NSUInteger x = 0; x < w; x++) {
++        float d = px[y * w + x];
++        if (d != d) { nan++; d = 0; }
++        sum += d;
++        if (d < mn) mn = d;
++        if (d > mx) mx = d;
++        if (d >= 0.99999f) at1++;
++        if (d <= 0.00001f) at0++;
++        if (img && (x % step == 0) && (y % step == 0)) {
++          NSUInteger ox = x / step, oy = y / step;
++          if (ox < ow && oy < oh) {
++            float *o = &img[(oy * ow + ox) * 3];
++            o[0] = d < 0 ? 0 : (d > 1 ? 1 : d);
++            float r = (1.0f - d) * 32.0f;
++            o[1] = r < 0 ? 0 : (r > 1 ? 1 : r);
++            float b = (1.0f - d) * 256.0f;
++            o[2] = b < 0 ? 0 : (b > 1 ? 1 : b);
++          }
++        }
++      }
++    }
++    double n = (double)(w * h);
++    fprintf(stderr, "[ftrace] f%u pass %u DEPTH %lux%lu fmt=%lu: min=%.5f max=%.5f avg=%.5f at1=%.1f%% at0=%.1f%% nan=%lu status=%ld\n",
++            frame, pass, (unsigned long)w, (unsigned long)h, (unsigned long)fmt, mn, mx, sum / n,
++            100.0 * at1 / n, 100.0 * at0 / n, nan, (long)done.status);
++    if (img) {
++      char name[96];
++      snprintf(name, sizeof name, "bcd-ftrace-f%u-pass%02u-depth.ppm", frame, pass);
++      ft_save_ppm(name, ow, oh, img, 0);
++      free(img);
++    }
++    [buf release];
++   }
++  }];
++}
++
+ static void ft_tex_desc(char *out, size_t n, id<MTLTexture> t) {
+   if (!t) { snprintf(out, n, "none"); return; }
+-  snprintf(out, n, "%p fmt=%lu %lux%lu mips=%lu type=%lu samples=%lu storage=%lu%s", (void *)t, (unsigned long)t.pixelFormat,
++  snprintf(out, n, "%p fmt=%lu %lux%lu mips=%lu type=%lu samples=%lu storage=%lu gpu=%#llx%s", (void *)t, (unsigned long)t.pixelFormat,
+            (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.mipmapLevelCount, (unsigned long)t.textureType,
+-           (unsigned long)t.sampleCount, (unsigned long)t.storageMode, t == g_cap_fs_tex0 ? " (=BACKBUFFER)" : "");
++           (unsigned long)t.sampleCount, (unsigned long)t.storageMode, (unsigned long long)t.gpuResourceID._impl,
++           t == g_cap_fs_tex0 ? " (=BACKBUFFER)" : "");
+ }
+ 
+ static void ft_pass_begin(uint64_t cb, uint64_t enc, const struct WMTRenderPassInfo *info) {
+@@ -3782,9 +3847,13 @@ static void ft_pass_begin(uint64_t cb, uint64_t enc, const struct WMTRenderPassI
+   g_ft_cb = (id<MTLCommandBuffer>)cb;
+   g_ft_enc = enc;
+   g_ft_color0 = (id<MTLTexture>)(info->colors[0].resolve_texture ? info->colors[0].resolve_texture : info->colors[0].texture);
++  g_ft_color1 = (id<MTLTexture>)(info->colors[1].resolve_texture ? info->colors[1].resolve_texture : info->colors[1].texture);
++  g_ft_color2 = (id<MTLTexture>)(info->colors[2].resolve_texture ? info->colors[2].resolve_texture : info->colors[2].texture);
++  g_ft_depth = (id<MTLTexture>)info->depth.texture;
+   g_ft_draws = g_ft_skipped = g_ft_psos = g_ft_nullpso = g_ft_logged = 0;
+   g_ft_have_vp = g_ft_have_sc = 0;
+   g_ft_cull = -1;
++  g_ft_pso = 0;
+ }
+ 
+ static void ft_log_draw(const char *what, const struct wmtcmd_base *cmd, int pso_ok) {
+@@ -3799,8 +3868,8 @@ static void ft_log_draw(const char *what, const struct wmtcmd_base *cmd, int pso
+              (unsigned long long)b->index_count, (unsigned)b->index_type, (void *)b->index_buffer,
+              (unsigned long long)b->index_buffer_offset, b->instance_count, b->base_vertex);
+   }
+-  fprintf(stderr, "[ftrace] f%u pass %u   %s #%u type=%u %s pso_ok=%d cull=%d", g_ft_frame, g_ft_pass, what, g_ft_draws,
+-          (unsigned)cmd->type, a, pso_ok, g_ft_cull);
++  fprintf(stderr, "[ftrace] f%u pass %u   %s #%u type=%u %s pso=%p pso_ok=%d cull=%d", g_ft_frame, g_ft_pass, what, g_ft_draws,
++          (unsigned)cmd->type, a, (void *)(uintptr_t)g_ft_pso, pso_ok, g_ft_cull);
+   if (g_ft_have_vp)
+     fprintf(stderr, " vp=(%.1f,%.1f %.1fx%.1f z%.2f..%.2f)", g_ft_vp.originX, g_ft_vp.originY, g_ft_vp.width,
+             g_ft_vp.height, g_ft_vp.znear, g_ft_vp.zfar);
+@@ -3828,6 +3897,16 @@ static void ft_log_draw(const char *what, const struct wmtcmd_base *cmd, int pso
+     memcpy(&cb0, (const uint8_t *)cbt.contents + g_ft_voff[29], 8);
+     fprintf(stderr, " vs-cb0=%#llx", (unsigned long long)cb0);
+   }
++  if (g_ft_draws == 0 && g_ft_color0 && g_ft_color0.width >= 640 && g_ft_color0.pixelFormat == MTLPixelFormatRGBA16Float) {
++    id<MTLBuffer> fb = g_ft_fbuf[30];
++    if (fb && fb.storageMode != MTLStorageModePrivate && g_ft_foff[30] + 128 <= fb.length) {
++      const uint64_t *r = (const uint64_t *)((const uint8_t *)fb.contents + g_ft_foff[30]);
++      fprintf(stderr, " fbuf30=[");
++      for (int i = 0; i < 16; i++)
++        fprintf(stderr, "%s%#llx", i ? "," : "", (unsigned long long)r[i]);
++      fprintf(stderr, "]");
++    }
++  }
+   fprintf(stderr, "\n");
+ }
+ 
+@@ -3835,6 +3914,7 @@ static void ft_cmd(const struct wmtcmd_base *cmd, int pso_ok) {
+   switch ((enum WMTRenderCommandType)cmd->type) {
+   case WMTRenderCommandSetPSO: {
+     const struct wmtcmd_render_setpso *b = (const void *)cmd;
++    g_ft_pso = b->pso;
+     g_ft_psos++;
+     if (!b->pso) g_ft_nullpso++;
+     break;
+@@ -3864,6 +3944,16 @@ static void ft_cmd(const struct wmtcmd_base *cmd, int pso_ok) {
+     if (b->index < 32) g_ft_voff[b->index] = b->offset;
+     break;
+   }
++  case WMTRenderCommandSetFragmentBuffer: {
++    const struct wmtcmd_render_setbuffer *b = (const void *)cmd;
++    if (b->index < 32) { g_ft_fbuf[b->index] = (id<MTLBuffer>)b->buffer; g_ft_foff[b->index] = b->offset; }
++    break;
++  }
++  case WMTRenderCommandSetFragmentBufferOffset: {
++    const struct wmtcmd_render_setbufferoffset *b = (const void *)cmd;
++    if (b->index < 32) g_ft_foff[b->index] = b->offset;
++    break;
++  }
+   default:
+     if (wmt_render_cmd_is_draw(cmd->type)) {
+       int ok = pso_ok;
+@@ -3885,7 +3975,15 @@ static int ft_pass_end(uint64_t enc) {
+   [(id<MTLCommandEncoder>)enc endEncoding];
+   fprintf(stderr, "[ftrace] f%u pass %u END draws=%u skipped=%u psos=%u null-psos=%u\n", g_ft_frame, g_ft_pass,
+           g_ft_draws, g_ft_skipped, g_ft_psos, g_ft_nullpso);
+-  ft_readback(g_ft_cb, g_ft_color0, fence, g_ft_frame, g_ft_pass);
++  ft_readback(g_ft_cb, g_ft_color0, fence, g_ft_frame, g_ft_pass, "");
++  if (g_ft_save_all_frame && g_ft_frame == g_ft_save_all_frame && g_ft_draws > 0) {
++    if (g_ft_color1 && g_ft_color1.width >= 640)
++      ft_readback(g_ft_cb, g_ft_color1, fence, g_ft_frame, g_ft_pass, "-c1");
++    if (g_ft_color2 && g_ft_color2.width >= 640)
++      ft_readback(g_ft_cb, g_ft_color2, fence, g_ft_frame, g_ft_pass, "-c2");
++    if (g_ft_depth && g_ft_depth.width >= 640)
++      ft_readback_depth(g_ft_cb, g_ft_depth, fence, g_ft_frame, g_ft_pass);
++  }
+   /* the fence is deliberately not released: the command buffer may hold it unretained (34 per run) */
+   }
+   g_ft_enc = 0;
