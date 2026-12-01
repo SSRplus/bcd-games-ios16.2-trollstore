@@ -1,0 +1,403 @@
+diff --git a/src/airconv/air_signature.cpp b/src/airconv/air_signature.cpp
+index 8c05f4e..d8cb033 100644
+--- a/src/airconv/air_signature.cpp
++++ b/src/airconv/air_signature.cpp
+@@ -128,6 +128,29 @@ uint32_t ArgumentBufferBuilder::DefineTexture(
+   return element_index;
+ };
+ 
++void ArgumentBufferBuilder::DowngradeMultisampleTexture(uint32_t index) {
++  if (index >= fieldsType.size())
++    return;
++  if (auto *tex = std::get_if<ArgumentBindingTexture>(&fieldsType[index])) {
++    auto downgrade = [](TextureKind k) {
++      switch (k) {
++      case TextureKind::texture_2d_ms:
++        return TextureKind::texture_2d;
++      case TextureKind::depth_2d_ms:
++        return TextureKind::depth_2d;
++      case TextureKind::texture_2d_ms_array:
++        return TextureKind::texture_2d_array;
++      case TextureKind::depth_2d_ms_array:
++        return TextureKind::depth_2d_array;
++      default:
++        return k;
++      }
++    };
++    tex->type.resource_kind_logical = downgrade(tex->type.resource_kind_logical);
++    tex->type.resource_kind = downgrade(tex->type.resource_kind);
++  }
++};
++
+ uint32_t ArgumentBufferBuilder::DefineInteger64(
+   std::string name, uint32_t location_index
+ ) {
+diff --git a/src/airconv/air_signature.hpp b/src/airconv/air_signature.hpp
+index 72cd322..d6b7439 100644
+--- a/src/airconv/air_signature.hpp
++++ b/src/airconv/air_signature.hpp
+@@ -444,6 +444,8 @@ public:
+   uint32_t
+   DefineInteger64(std::string name, uint32_t location_index = UINT32_MAX);
+ 
++  void DowngradeMultisampleTexture(uint32_t index);
++
+   auto Build(llvm::LLVMContext &context, const llvm::DataLayout &layout) const
+     -> std::tuple<llvm::StructType *, llvm::MDNode *>;
+ 
+diff --git a/src/airconv/airconv_public.h b/src/airconv/airconv_public.h
+index aa94bb1..7fe3616 100644
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -141,6 +141,7 @@ struct MTL_SHADER_REFLECTION {
+   uint64_t UAVSlotMask;
+   uint64_t SRVSlotMaskHi;
+   uint64_t SRVSlotMaskLo;
++  uint64_t SRVMultisampleMaskLo;
+   uint32_t NumOutputElement;
+   uint32_t ThreadsPerPatch;
+   uint32_t ArgumentTableQwords;
+@@ -305,6 +306,8 @@ struct SM50_SHADER_PSO_PIXEL_SHADER_DATA {
+   bool dual_source_blending;
+   bool disable_depth_output;
+   uint32_t unorm_output_reg_mask;
++  uint32_t non_ms_srv_lo_mask_lo;
++  uint32_t non_ms_srv_lo_mask_hi;
+ };
+ 
+ struct SM50_IA_INPUT_ELEMENT {
+diff --git a/src/airconv/dxbc_converter.cpp b/src/airconv/dxbc_converter.cpp
+index 65657a2..a2000fb 100644
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -117,12 +117,22 @@ auto get_item_in_argbuf_binding_table(uint32_t argbuf_index, uint32_t index) {
+ void setup_binding_table(
+   const ShaderInfo *shader_info, io_binding_map &resource_map,
+   air::FunctionSignatureBuilder &func_signature, llvm::Module &module,
+-  uint32_t argbuffer_constant_slot, uint32_t argbuffer_slot
++  uint32_t argbuffer_constant_slot, uint32_t argbuffer_slot,
++  uint64_t non_ms_srv_lo_mask = 0
+ ) {
+   uint32_t binding_table_index = ~0u;
+   uint32_t cbuf_table_index = ~0u;
+   if (!shader_info->binding_table.Empty()) {
+-    auto [type, metadata] = shader_info->binding_table.Build(
++    auto binding_table = shader_info->binding_table;
++    if (non_ms_srv_lo_mask) {
++      for (auto &[range_id, srv] : shader_info->srvMap) {
++        if (range_id < 64 && (non_ms_srv_lo_mask & (1ULL << range_id)) &&
++            srv.resource_type != shader::common::ResourceType::NonApplicable) {
++          binding_table.DowngradeMultisampleTexture(srv.arg_index);
++        }
++      }
++    }
++    auto [type, metadata] = binding_table.Build(
+       module.getContext(), module.getDataLayout()
+     );
+     std::string arg_name = "binding_table";
+@@ -188,7 +198,14 @@ void setup_binding_table(
+       // TODO: abstract SM 5.0 binding
+       auto access =
+         srv.sampled ? air::MemoryAccess::sample : air::MemoryAccess::read;
+-      auto texture_kind_logical = air::to_air_resource_type(srv.resource_type, srv.compared);
++      auto res_type = srv.resource_type;
++      if (range_id < 64 && (non_ms_srv_lo_mask & (1ULL << range_id))) {
++        if (res_type == shader::common::ResourceType::Texture2DMultisampled)
++          res_type = shader::common::ResourceType::Texture2D;
++        else if (res_type == shader::common::ResourceType::Texture2DMultisampledArray)
++          res_type = shader::common::ResourceType::Texture2DArray;
++      }
++      auto texture_kind_logical = air::to_air_resource_type(res_type, srv.compared);
+       auto scaler_type = air::to_air_scaler_type(srv.scaler_type);
+       resource_map.srv_range_map[range_id] = {
+         air::MSLTexture{
+@@ -422,12 +439,15 @@ llvm::Error convert_dxbc_pixel_shader(
+   bool pso_dual_source_blending = false;
+   bool pso_disable_depth_output = false;
+   uint32_t pso_unorm_output_reg_mask = 0;
++  uint64_t pso_non_ms_srv_lo_mask = 0;
+   SM50_SHADER_PSO_PIXEL_SHADER_DATA *pso_data = nullptr;
+   if (args_get_data<SM50_SHADER_PSO_PIXEL_SHADER, SM50_SHADER_PSO_PIXEL_SHADER_DATA>(pArgs, &pso_data)) {
+     pso_dual_source_blending = pso_data->dual_source_blending;
+     pso_disable_depth_output = pso_data->disable_depth_output;
+     pso_unorm_output_reg_mask = pso_data->unorm_output_reg_mask;
+     pso_sample_mask = pso_data->sample_mask;
++    pso_non_ms_srv_lo_mask =
++      ((uint64_t)pso_data->non_ms_srv_lo_mask_hi << 32) | pso_data->non_ms_srv_lo_mask_lo;
+   }
+ 
+   /* ml1031: the interpolants the paired vertex stage actually writes.
+@@ -517,7 +537,10 @@ llvm::Error convert_dxbc_pixel_shader(
+     };
+   }
+ 
+-  setup_binding_table(shader_info, resource_map, func_signature, module);
++  setup_binding_table(
++    shader_info, resource_map, func_signature, module,
++    kConstantBufferBindIndex, kArgumentBufferBindIndex, pso_non_ms_srv_lo_mask
++  );
+ 
+   auto [function, function_metadata] =
+     func_signature.CreateFunction(name, context, module, 0, false);
+@@ -1128,6 +1151,7 @@ static int parse_shader(
+   uint64_t binding_uav_mask = 0;
+   uint64_t binding_srv_hi_mask = 0;
+   uint64_t binding_srv_lo_mask = 0;
++  uint64_t binding_srv_ms_lo_mask = 0;
+ 
+   for (auto &[range_id, cbv] : shader_info->cbufferMap) {
+     // TODO: abstract SM 5.0 binding
+@@ -1219,6 +1243,10 @@ static int parse_shader(
+       binding_srv_hi_mask |= (1ULL << (range_id - 64));
+     } else {
+       binding_srv_lo_mask |= (1ULL << range_id);
++      if (srv.resource_type == ResourceType::Texture2DMultisampled ||
++          srv.resource_type == ResourceType::Texture2DMultisampledArray) {
++        binding_srv_ms_lo_mask |= (1ULL << range_id);
++      }
+     }
+   }
+   for (auto &[range_id, uav] : shader_info->uavMap) {
+@@ -1311,6 +1339,7 @@ static int parse_shader(
+     pRefl->SamplerSlotMask = binding_sampler_mask;
+     pRefl->SRVSlotMaskHi = binding_srv_hi_mask;
+     pRefl->SRVSlotMaskLo = binding_srv_lo_mask;
++    pRefl->SRVMultisampleMaskLo = binding_srv_ms_lo_mask;
+     pRefl->UAVSlotMask = binding_uav_mask;
+     pRefl->NumConstantBuffers = sm50_shader->args_reflection_cbuffer.size();
+     pRefl->NumArguments = sm50_shader->args_reflection.size();
+diff --git a/src/airconv/nt/dxbc_converter_base.cpp b/src/airconv/nt/dxbc_converter_base.cpp
+index 1b18ea8..e55846b 100644
+--- a/src/airconv/nt/dxbc_converter_base.cpp
++++ b/src/airconv/nt/dxbc_converter_base.cpp
+@@ -1483,7 +1483,9 @@ Converter::operator()(const InstLoad &load) {
+   if (!Offset->isNullValue())
+     Address = ir.CreateAdd(Address, Offset);
+ 
+-  llvm::Value *LOD = LoadOperand(load.src_address, kMaskComponentW);
++  llvm::Value *LOD = load.src_sample_index.has_value()
++                         ? ir.getInt32(0)
++                         : LoadOperand(load.src_address, kMaskComponentW);
+   llvm::Value *InBounds = SampleIndex ? nullptr : TextureAccessInBounds(air, ir, *Tex, Address, ArrayIndex, LOD);
+ 
+   auto [Value, Residency] =
+@@ -2263,7 +2265,17 @@ Converter::operator()(const InstSampleInfo &sample) {
+       SampleCount = air.CreateGetNumSamples();
+     }
+   } else {
+-    SampleCount = air.CreateTextureQuery(Tex->Texture, Tex->Handle, Texture::num_samples, ir.getInt32(0));
++    switch (Tex->Texture.kind) {
++    case Texture::texture2d_ms:
++    case Texture::texture2d_ms_array:
++    case Texture::depth_2d_ms:
++    case Texture::depth_2d_ms_array:
++      SampleCount = air.CreateTextureQuery(Tex->Texture, Tex->Handle, Texture::num_samples, ir.getInt32(0));
++      break;
++    default:
++      SampleCount = ir.getInt32(1);
++      break;
++    }
+   }
+ 
+   if (!sample.uint_result) {
+@@ -2292,7 +2304,17 @@ Converter::operator()(const InstSamplePos &sample) {
+       SampleCount = air.CreateGetNumSamples();
+     }
+   } else {
+-    SampleCount = air.CreateTextureQuery(Tex->Texture, Tex->Handle, Texture::num_samples, ir.getInt32(0));
++    switch (Tex->Texture.kind) {
++    case Texture::texture2d_ms:
++    case Texture::texture2d_ms_array:
++    case Texture::depth_2d_ms:
++    case Texture::depth_2d_ms_array:
++      SampleCount = air.CreateTextureQuery(Tex->Texture, Tex->Handle, Texture::num_samples, ir.getInt32(0));
++      break;
++    default:
++      SampleCount = ir.getInt32(1);
++      break;
++    }
+   }
+ 
+   llvm::Value *Index = LoadOperand(sample.src_sample_index, kMaskComponentX);
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index 7d44c66..2594e90 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -3565,12 +3565,24 @@ public:
+             enc.bindTexture<Stage>(slot, forward_rc(texture), viewId);
+           });
+         }
++        if constexpr (Stage == PipelineStage::Pixel) {
++          if (slot < 64 && ShaderStage.Shader &&
++              (ShaderStage.Shader->GetManagedShader()->reflection().SRVMultisampleMaskLo & (1ULL << slot))) {
++            InvalidateRenderPipeline();
++          }
++        }
+       } else {
+         // BIND NULL
+         if (ShaderStage.SRVs.unbind(slot)) {
+           EmitST([=](ArgumentEncodingContext& enc) {
+             enc.bindBuffer<Stage>(slot, {}, 0, {});
+           });
++          if constexpr (Stage == PipelineStage::Pixel) {
++            if (slot < 64 && ShaderStage.Shader &&
++                (ShaderStage.Shader->GetManagedShader()->reflection().SRVMultisampleMaskLo & (1ULL << slot))) {
++              InvalidateRenderPipeline();
++            }
++          }
+         }
+       }
+     }
+@@ -5074,6 +5086,21 @@ public:
+       Desc.IndexBufferFormat = SM50_INDEX_BUFFER_FORMAT_NONE;
+     }
+     Desc.SampleCount = state_.OutputMerger.SampleCount;
++    Desc.PSNonMSSRVSlotMaskLo = 0;
++    if (Desc.PixelShader && Desc.PixelShader->reflection().SRVMultisampleMaskLo) {
++      uint64_t mask = Desc.PixelShader->reflection().SRVMultisampleMaskLo;
++      while (mask) {
++        unsigned slot = __builtin_ctzll(mask);
++        mask &= mask - 1;
++        auto &srv = state_.ShaderStages[PipelineStage::Pixel].SRVs[slot].SRV;
++        if (srv && srv->texture()) {
++          auto ttype = srv->texture()->textureType(srv->viewId());
++          if (ttype == WMTTextureType2D || ttype == WMTTextureType2DArray) {
++            Desc.PSNonMSSRVSlotMaskLo |= (1ULL << slot);
++          }
++        }
++      }
++    }
+   }
+ 
+   template <bool IndexedDraw>
+diff --git a/src/d3d11/d3d11_pipeline.cpp b/src/d3d11/d3d11_pipeline.cpp
+index 72de459..4b2d887 100644
+--- a/src/d3d11/d3d11_pipeline.cpp
++++ b/src/d3d11/d3d11_pipeline.cpp
+@@ -39,7 +39,7 @@ public:
+       PixelShader = pDesc->PixelShader->get_shader(ShaderVariantPixel{
+           pDesc->SampleMask, pDesc->BlendState->IsDualSourceBlending(),
+           depth_stencil_format == WMTPixelFormatInvalid,
+-          unorm_output_reg_mask});
++          unorm_output_reg_mask, pDesc->PSNonMSSRVSlotMaskLo});
+       ps_valid_render_targets = pDesc->PixelShader->reflection().PSValidRenderTargets;
+     } else {
+       PixelShader = nullptr;
+diff --git a/src/d3d11/d3d11_pipeline.hpp b/src/d3d11/d3d11_pipeline.hpp
+index 2ef3845..3672ed9 100644
+--- a/src/d3d11/d3d11_pipeline.hpp
++++ b/src/d3d11/d3d11_pipeline.hpp
+@@ -26,6 +26,7 @@ struct MTL_GRAPHICS_PIPELINE_DESC {
+   SM50_INDEX_BUFFER_FORAMT IndexBufferFormat;
+   uint32_t SampleMask;
+   uint32_t GSPassthrough;
++  uint64_t PSNonMSSRVSlotMaskLo = 0;
+ };
+ 
+ struct MTL_COMPUTE_PIPELINE_DESC {
+@@ -64,6 +65,7 @@ template <> struct hash<MTL_GRAPHICS_PIPELINE_DESC> {
+     state.add((size_t)v.GSStripTopology);
+     state.add((size_t)v.SampleMask);
+     state.add((size_t)v.GSPassthrough);
++    state.add((size_t)v.PSNonMSSRVSlotMaskLo);
+     state.add((size_t)v.SampleCount);
+     state.add((size_t)v.NumColorAttachments);
+     for (unsigned i = 0; i < v.NumColorAttachments; i++) {
+@@ -133,7 +135,8 @@ template <> struct equal_to<MTL_GRAPHICS_PIPELINE_DESC> {
+            (x.SampleCount == y.SampleCount) &&
+            (x.IndexBufferFormat == y.IndexBufferFormat) &&
+            (x.SampleMask == y.SampleMask) &&
+-           (x.GSPassthrough == y.GSPassthrough);
++           (x.GSPassthrough == y.GSPassthrough) &&
++           (x.PSNonMSSRVSlotMaskLo == y.PSNonMSSRVSlotMaskLo);
+   }
+ };
+ } // namespace std
+diff --git a/src/d3d11/d3d11_pipeline_gs.cpp b/src/d3d11/d3d11_pipeline_gs.cpp
+index 15f3df7..c0711f4 100644
+--- a/src/d3d11/d3d11_pipeline_gs.cpp
++++ b/src/d3d11/d3d11_pipeline_gs.cpp
+@@ -38,7 +38,7 @@ public:
+       PixelShader = pDesc->PixelShader->get_shader(ShaderVariantPixel{
+           pDesc->SampleMask, pDesc->BlendState->IsDualSourceBlending(),
+           depth_stencil_format == WMTPixelFormatInvalid,
+-          unorm_output_reg_mask});
++          unorm_output_reg_mask, pDesc->PSNonMSSRVSlotMaskLo});
+       ps_valid_render_targets = pDesc->PixelShader->reflection().PSValidRenderTargets;
+     } else {
+       PixelShader = nullptr;
+diff --git a/src/d3d11/d3d11_pipeline_ts.cpp b/src/d3d11/d3d11_pipeline_ts.cpp
+index d8c129e..3637763 100644
+--- a/src/d3d11/d3d11_pipeline_ts.cpp
++++ b/src/d3d11/d3d11_pipeline_ts.cpp
+@@ -57,7 +57,7 @@ public:
+       PixelShader = pDesc->PixelShader->get_shader(ShaderVariantPixel{
+           pDesc->SampleMask, pDesc->BlendState->IsDualSourceBlending(),
+           depth_stencil_format == WMTPixelFormatInvalid,
+-          unorm_output_reg_mask});
++          unorm_output_reg_mask, pDesc->PSNonMSSRVSlotMaskLo});
+       ps_valid_render_targets = pDesc->PixelShader->reflection().PSValidRenderTargets;
+     } else {
+       PixelShader = nullptr;
+diff --git a/src/d3d11/d3d11_shader.cpp b/src/d3d11/d3d11_shader.cpp
+index c74e0bb..47477e3 100644
+--- a/src/d3d11/d3d11_shader.cpp
++++ b/src/d3d11/d3d11_shader.cpp
+@@ -187,6 +187,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+   h.update(variant.unorm_output_reg_mask);
+   h.update(variant.dual_source_blending);
+   h.update(variant.disable_depth_output);
++  h.update(variant.non_ms_srv_lo_mask);
+   auto variant_digest = h.final();
+   std::string func_name = "ps_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string();
+ 
+@@ -198,6 +199,8 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+     data.dual_source_blending = variant.dual_source_blending;
+     data.disable_depth_output = variant.disable_depth_output;
+     data.unorm_output_reg_mask = variant.unorm_output_reg_mask;
++    data.non_ms_srv_lo_mask_lo = (uint32_t)(variant.non_ms_srv_lo_mask & 0xffffffffu);
++    data.non_ms_srv_lo_mask_hi = (uint32_t)(variant.non_ms_srv_lo_mask >> 32);
+ 
+     sm50_bitcode_t compile_result = nullptr;
+     sm50_error_t sm50_err = nullptr;
+diff --git a/src/d3d11/d3d11_shader.hpp b/src/d3d11/d3d11_shader.hpp
+index 5a6c0bf..a793a3b 100644
+--- a/src/d3d11/d3d11_shader.hpp
++++ b/src/d3d11/d3d11_shader.hpp
+@@ -104,11 +104,13 @@ struct ShaderVariantPixel {
+   bool dual_source_blending;
+   bool disable_depth_output;
+   uint32_t unorm_output_reg_mask;
++  uint64_t non_ms_srv_lo_mask = 0;
+   bool operator==(const this_type &rhs) const {
+     return sample_mask == rhs.sample_mask &&
+            dual_source_blending == rhs.dual_source_blending &&
+            disable_depth_output == rhs.disable_depth_output &&
+-           unorm_output_reg_mask == rhs.unorm_output_reg_mask;
++           unorm_output_reg_mask == rhs.unorm_output_reg_mask &&
++           non_ms_srv_lo_mask == rhs.non_ms_srv_lo_mask;
+   }
+ };
+ 
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 11742b8..6c30088 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -6263,6 +6263,8 @@ struct SM50_SHADER_PSO_PIXEL_SHADER_DATA32 {
+   bool dual_source_blending;
+   bool disable_depth_output;
+   uint32_t unorm_output_reg_mask;
++  uint32_t non_ms_srv_lo_mask_lo;
++  uint32_t non_ms_srv_lo_mask_hi;
+ };
+ 
+ struct SM50_SHADER_GS_PASS_THROUGH_DATA32 {
+@@ -6336,6 +6338,8 @@ sm50_compilation_argument32_convert(
+       data->disable_depth_output = src->disable_depth_output;
+       data->sample_mask = src->sample_mask;
+       data->dual_source_blending = src->dual_source_blending;
++      data->non_ms_srv_lo_mask_lo = src->non_ms_srv_lo_mask_lo;
++      data->non_ms_srv_lo_mask_hi = src->non_ms_srv_lo_mask_hi;
+       break;
+     }
+     case SM50_SHADER_IA_INPUT_LAYOUT: {
