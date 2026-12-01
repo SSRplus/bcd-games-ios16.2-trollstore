@@ -67,16 +67,20 @@ index aa94bb1..7fe3616 100644
  
  struct SM50_IA_INPUT_ELEMENT {
 diff --git a/src/airconv/dxbc_converter.cpp b/src/airconv/dxbc_converter.cpp
-index 65657a2..a2000fb 100644
+index 65657a2..cdd11f7 100644
 --- a/src/airconv/dxbc_converter.cpp
 +++ b/src/airconv/dxbc_converter.cpp
-@@ -117,12 +117,22 @@ auto get_item_in_argbuf_binding_table(uint32_t argbuf_index, uint32_t index) {
- void setup_binding_table(
+@@ -114,15 +114,25 @@ auto get_item_in_argbuf_binding_table(uint32_t argbuf_index, uint32_t index) {
+   });
+ };
+ 
+-void setup_binding_table(
++static void setup_binding_table_with_mask(
    const ShaderInfo *shader_info, io_binding_map &resource_map,
    air::FunctionSignatureBuilder &func_signature, llvm::Module &module,
 -  uint32_t argbuffer_constant_slot, uint32_t argbuffer_slot
 +  uint32_t argbuffer_constant_slot, uint32_t argbuffer_slot,
-+  uint64_t non_ms_srv_lo_mask = 0
++  uint64_t non_ms_srv_lo_mask
  ) {
    uint32_t binding_table_index = ~0u;
    uint32_t cbuf_table_index = ~0u;
@@ -111,7 +115,25 @@ index 65657a2..a2000fb 100644
        auto scaler_type = air::to_air_scaler_type(srv.scaler_type);
        resource_map.srv_range_map[range_id] = {
          air::MSLTexture{
-@@ -422,12 +439,15 @@ llvm::Error convert_dxbc_pixel_shader(
+@@ -267,6 +284,17 @@ void setup_binding_table(
+   }
+ };
+ 
++void setup_binding_table(
++  const ShaderInfo *shader_info, io_binding_map &resource_map,
++  air::FunctionSignatureBuilder &func_signature, llvm::Module &module,
++  uint32_t argbuffer_constant_slot, uint32_t argbuffer_slot
++) {
++  setup_binding_table_with_mask(
++    shader_info, resource_map, func_signature, module,
++    argbuffer_constant_slot, argbuffer_slot, 0
++  );
++};
++
+ void setup_immediate_constant_buffer(
+   const ShaderInfo *shader_info, io_binding_map &resource_map,
+   air::AirType &types, llvm::Module &module, llvm::IRBuilder<> &builder
+@@ -422,12 +450,15 @@ llvm::Error convert_dxbc_pixel_shader(
    bool pso_dual_source_blending = false;
    bool pso_disable_depth_output = false;
    uint32_t pso_unorm_output_reg_mask = 0;
@@ -127,19 +149,19 @@ index 65657a2..a2000fb 100644
    }
  
    /* ml1031: the interpolants the paired vertex stage actually writes.
-@@ -517,7 +537,10 @@ llvm::Error convert_dxbc_pixel_shader(
+@@ -517,7 +548,10 @@ llvm::Error convert_dxbc_pixel_shader(
      };
    }
  
 -  setup_binding_table(shader_info, resource_map, func_signature, module);
-+  setup_binding_table(
++  setup_binding_table_with_mask(
 +    shader_info, resource_map, func_signature, module,
 +    kConstantBufferBindIndex, kArgumentBufferBindIndex, pso_non_ms_srv_lo_mask
 +  );
  
    auto [function, function_metadata] =
      func_signature.CreateFunction(name, context, module, 0, false);
-@@ -1128,6 +1151,7 @@ static int parse_shader(
+@@ -1128,6 +1162,7 @@ static int parse_shader(
    uint64_t binding_uav_mask = 0;
    uint64_t binding_srv_hi_mask = 0;
    uint64_t binding_srv_lo_mask = 0;
@@ -147,7 +169,7 @@ index 65657a2..a2000fb 100644
  
    for (auto &[range_id, cbv] : shader_info->cbufferMap) {
      // TODO: abstract SM 5.0 binding
-@@ -1219,6 +1243,10 @@ static int parse_shader(
+@@ -1219,6 +1254,10 @@ static int parse_shader(
        binding_srv_hi_mask |= (1ULL << (range_id - 64));
      } else {
        binding_srv_lo_mask |= (1ULL << range_id);
@@ -158,7 +180,7 @@ index 65657a2..a2000fb 100644
      }
    }
    for (auto &[range_id, uav] : shader_info->uavMap) {
-@@ -1311,6 +1339,7 @@ static int parse_shader(
+@@ -1311,6 +1350,7 @@ static int parse_shader(
      pRefl->SamplerSlotMask = binding_sampler_mask;
      pRefl->SRVSlotMaskHi = binding_srv_hi_mask;
      pRefl->SRVSlotMaskLo = binding_srv_lo_mask;
