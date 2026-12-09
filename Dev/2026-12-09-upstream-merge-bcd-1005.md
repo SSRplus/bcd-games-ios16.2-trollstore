@@ -22,7 +22,7 @@ upstream เพิ่ม UI ใหม่ ~27,000 บรรทัด (`@Observabl
 | ไฟล์ | วิธี |
 |---|---|
 | `app/Madeira/BCD{DownloadsView,FrontEnd,HomeView,LibraryView,Settings,SettingsAppearance,Theme}.swift` | ใช้ฝั่ง fork (iOS 16 compat) |
-| `app/Madeira/GameRecommendationsList.swift` | union: รวม opt-in DLL ของ fork (`wined3d`) กับ upstream (`icuuc/icuin/sapi/windows.gaming.ui.gamebar`) ทั้ง allowlist และข้อความ error |
+| `app/Madeira/GameRecommendationsList.swift` | 3-way merge จริง (ต้องเป็นของ upstream เพราะ `recommended/recommendations.json` v99 ใช้ env/opt-in ใหม่ที่ policy เก่าจะปฏิเสธทั้งไฟล์); union: รวม opt-in DLL ของ fork (`wined3d`) กับ upstream (`icuuc/icuin/sapi/windows.gaming.ui.gamebar`) ทั้ง allowlist และข้อความ error |
 | `tools/build-wine-extra-dlls.sh` | union ตัวแปร `$W3D … $SECHOST …` |
 | `build/tools/gen-config-catalog.py` | union รายชื่อสคริปต์ + คำอธิบาย icuuc/icuin + wined3d |
 | `tests/host/check-{dxcompiler,kernelbase,optin-dlls}*.py` | ใช้ฝั่ง upstream |
