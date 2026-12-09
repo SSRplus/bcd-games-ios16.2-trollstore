@@ -70,7 +70,7 @@ check("any launch: explorer without a program of its own is the Desktop, never a
 check("on an A13 or later device both entry points return before reading anything (no config, no PE header)",
       lib.startswith("static func libraryRefusal(_ entry: LibraryEntry) -> String? {\n        guard !facts.tier2 || !facts.x64 else { return nil }")
       and any_launch.startswith("static func launchRefusal(desktopEntry: Bool, dock: Bool) -> String? {\n        guard !facts.tier2 || !facts.x64 else { return nil }")
-      and "guard let text = refusal(facts, launch, gateOn: true), gateOn else { return nil }" in gate)
+      and "guard let text = refusal(facts, launch, gateOn: true, strictGPU: strictGPU), gateOn else { return nil }" in gate)
 check("a refusal is logged with the way out", '"[device] \\(via) refused (desktop=' in gate
       and "env.MADEIRA_DEVICE_GATE = 0 starts it anyway" in gate)
 check("the start-up line names the family, the argument-buffer tier and the CPU features",
@@ -123,11 +123,11 @@ for l in [game, game64, desktop] {
 expect(D.notice(a14) == nil, "A14: no notice")
 expect(D.notice(a13) == D.meshNotice, "A13: the mesh-shader notice")
 expect(D.notice(a12) == nil && D.notice(a10) == nil, "A12/A10: refused, not noticed")
-expect(D.refusal(a12, game, gateOn: true) == D.gpuMessage, "A12: a game gets the GPU message")
-expect(D.refusal(a12, game64, gateOn: true) == D.gpuMessage, "A12: a 64-bit game too (its CPU is fine)")
+expect(D.refusal(a12, game, gateOn: true, strictGPU: true) == D.gpuMessage and D.refusal(a12, game, gateOn: true) == nil, "A12: a game gets the GPU message")
+expect(D.refusal(a12, game64, gateOn: true, strictGPU: true) == D.gpuMessage, "A12: a 64-bit game too (its CPU is fine)")
 expect(D.refusal(a12, desktop, gateOn: true) == nil, "A12: the Desktop starts")
 expect(D.refusal(a10, game64, gateOn: true) == D.cpuMessage, "A10: a 64-bit program gets the CPU message")
-expect(D.refusal(a10, game, gateOn: true) == D.gpuMessage, "A10: a 32-bit game gets the GPU message")
+expect(D.refusal(a10, game, gateOn: true, strictGPU: true) == D.gpuMessage, "A10: a 32-bit game gets the GPU message")
 expect(D.refusal(a10, desktop, gateOn: true) == nil, "A10: the Desktop starts")
 expect(D.quotedProgram("/desktop=shell,1280x720 \"C:\\Games\\X\\x.exe\" -w") == "C:\\Games\\X\\x.exe", "the quoted program")
 expect(D.quotedProgram("/desktop=shell,1280x720 C:\\windows\\system32\\services.exe") == nil, "no quoted program: none")

@@ -60,12 +60,18 @@ enum DeviceCapability {
         + "most Direct3D 12 games do not start. Direct3D 9 games are not affected."
 
     /// The gate: nil starts the launch, otherwise the message that refuses it.
-    static func refusal(_ facts: Facts, _ launch: Launch, gateOn: Bool) -> String? {
+    /// Claude/bcd: a Tier 1 GPU (A11 and later without Tier 2) no longer refuses games by default: they start,
+    /// with a one-time notice (tier1Notice). strictGPU (env.MADEIRA_DEVICE_GATE_GPU = 1) restores the old refusal.
+    static func refusal(_ facts: Facts, _ launch: Launch, gateOn: Bool, strictGPU: Bool = false) -> String? {
         guard gateOn else { return nil }
         if !facts.x64 && launch.x64 { return cpuMessage }
-        if !facts.tier2 && !launch.desktop { return gpuMessage }
+        if strictGPU && !facts.tier2 && !launch.desktop { return gpuMessage }
         return nil
     }
+
+    static let tier1Notice = "This device's graphics chip (A11-A12) has Tier 1 argument buffers. Direct3D games "
+        + "are started anyway (experimental): some may crash or draw wrongly. 32-bit Direct3D 9 games are the "
+        + "most likely to work. env.MADEIRA_DEVICE_GATE_GPU = 1 brings the old refusal back."
 
     /// The one-time notice an A13 gets, or nil.
     static func notice(_ facts: Facts) -> String? { facts.tier2 && !facts.apple7 ? meshNotice : nil }
@@ -97,6 +103,12 @@ enum DeviceCapability {
     }
 
     /// env.MADEIRA_DEVICE_GATE, the game's own file first: "0" turns the gate off.
+    /// env.MADEIRA_DEVICE_GATE_GPU = 1 refuses games on a Tier 1 GPU again (default: they start).
+    static var strictGPU: Bool {
+        if let v = MadeiraConfig.gameValue("env.MADEIRA_DEVICE_GATE_GPU") { return v == "1" }
+        return ProcessInfo.processInfo.environment["MADEIRA_DEVICE_GATE_GPU"] == "1"
+    }
+
     static var gateOn: Bool {
         if let v = MadeiraConfig.gameValue("env.MADEIRA_DEVICE_GATE") { return v != "0" }
         return MadeiraConfig.flag("MADEIRA_DEVICE_GATE")   // 0: games start even where this device's GPU or CPU cannot run them (they crash or draw garbage); unset/1: refused with a message
@@ -108,15 +120,15 @@ enum DeviceCapability {
     static func logStartup() {
         let f = facts
         func bit(_ b: Bool?) -> String { b.map { $0 ? "1" : "0" } ?? "?" }
-        let verdict = refusal(f, Launch(desktop: false, x64: false), gateOn: true) != nil ? "refused"
-            : notice(f) != nil ? "no-mesh" : "ok"
+        let verdict = refusal(f, Launch(desktop: false, x64: false), gateOn: true, strictGPU: strictGPU) != nil ? "refused"
+            : !f.tier2 ? "tier1-experimental" : notice(f) != nil ? "no-mesh" : "ok"
         LogStore.shared.log("[device] gpu=\"\(gpu?.name ?? "none")\" family=\(family)"
             + " argument-buffers=tier\(f.tier2 ? 2 : 1) mesh=\(f.apple7 ? 1 : 0)"
             + " bc=\(gpu.map { g in if #available(iOS 16.4, *) { return g.supportsBCTextureCompression } else { return false } } == true ? 1 : 0)"
             + " atomics64=\(gpu?.supportsFamily(.apple9) == true ? 1 : 0)"
             + " cpu-lse=\(bit(f.lse)) cpu-lrcpc=\(bit(f.lrcpc)) direct3d=\(verdict) x64=\(f.x64 ? "ok" : "refused")"
             + ((!f.tier2 || !f.x64) && !gateOn ? " gate=off" : ""))
-        guard let text = notice(f) else { return }
+        guard let text = (!f.tier2 && !strictGPU ? tier1Notice : notice(f)) else { return }
         LogStore.shared.log("[device] " + text)
         if !UserDefaults.standard.bool(forKey: noticeKey) {
             UserDefaults.standard.set(true, forKey: noticeKey)
@@ -149,7 +161,7 @@ enum DeviceCapability {
     }
 
     private static func refused(_ launch: Launch, _ via: String) -> String? {
-        guard let text = refusal(facts, launch, gateOn: true), gateOn else { return nil }
+        guard let text = refusal(facts, launch, gateOn: true, strictGPU: strictGPU), gateOn else { return nil }
         LogStore.shared.log("[device] \(via) refused (desktop=\(launch.desktop ? 1 : 0) x64=\(launch.x64 ? 1 : 0); "
                             + "env.MADEIRA_DEVICE_GATE = 0 starts it anyway): \(text)", level: .error)
         return text

@@ -1,0 +1,38 @@
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 6c30088..c99c65f 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -1232,6 +1232,33 @@ static bool query_bc_support(void) {
+       }
+       if ([dev respondsToSelector:@selector(supports32BitFloatFiltering)])
+         float32_filter = [dev supports32BitFloatFiltering] ? 1 : 0;
++      /* Claude/bcd 0028: Tier 1 probe. On an A11/A12 GPU (argument buffers Tier 1) DXMT still writes
++       * gpuResourceID / gpuAddress into argument buffers. Log what Metal answers, once, so the next
++       * log says whether the IDs are usable (non-zero, distinct) on this GPU. */
++      {
++        NSUInteger tier = (NSUInteger)[dev argumentBuffersSupport];   /* 0 = Tier1, 1 = Tier2 */
++        uint64_t tex_a = 0, tex_b = 0, smp = 0, buf_addr = 0;
++        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
++                                                                                      width:4 height:4 mipmapped:NO];
++        td.usage = MTLTextureUsageShaderRead;
++        id<MTLTexture> ta = [dev newTextureWithDescriptor:td];
++        id<MTLTexture> tb = [dev newTextureWithDescriptor:td];
++        MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
++        sd.supportArgumentBuffers = YES;
++        id<MTLSamplerState> ss = [dev newSamplerStateWithDescriptor:sd];
++        id<MTLBuffer> bb = [dev newBufferWithLength:16384 options:MTLResourceStorageModeShared];
++        if (ta) tex_a = [ta gpuResourceID]._impl;
++        if (tb) tex_b = [tb gpuResourceID]._impl;
++        if (ss) smp = [ss gpuResourceID]._impl;
++        if (bb) buf_addr = [bb gpuAddress];
++        dprintf(STDERR_FILENO,
++                "[tier1-probe] claude/bcd argumentBuffersSupport=Tier%d texture-ids=0x%llx,0x%llx (%s) sampler-id=0x%llx buffer-address=0x%llx%s\n",
++                tier == 1 ? 2 : 1, (unsigned long long)tex_a, (unsigned long long)tex_b,
++                (tex_a != 0 && tex_a != tex_b) ? "distinct" : "ZERO/EQUAL: bindless texture handles unusable",
++                (unsigned long long)smp, (unsigned long long)buf_addr,
++                tier == 1 ? "" : " (Tier 1 GPU: ids written to argument buffers are not guaranteed)");
++        [ta release]; [tb release]; [ss release]; [sd release]; [bb release];
++      }
+       [dev release];
+     }
+   }
