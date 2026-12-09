@@ -1,3 +1,5 @@
+/* Portions copyright 2026 noralstat: multi-argument ExecuteIndirect from CPU-written records (indirect-expand), from
+ * thebcd69/bcd-games pull request #67 (GPL-3.0-only). See THIRD-PARTY-NOTICES.md. */
 /* Portions copyright 2026 spitefulowl and 125hz: code taken from https://github.com/willfaust/Madeira (pull requests #462 and #516)
  * under GPL-3.0-or-later and modified for BCD in October and November 2026. See THIRD-PARTY-NOTICES.md. */
 /* Portions copyright 2026 The Porthole authors: code taken from https://github.com/tylerkaska112/Porthole (commit 99ec315, patches 0191 and 0196)
@@ -1167,6 +1169,49 @@ static int mad_rp_drop_dual_source(struct WMTRenderPipelineInfo *rp) {
         }
     }
     return changed;
+}
+/* madeira-bcd (round 714, M1 S1; Cyberpunk 2077 D1DGGH, 5DE5T4, DNXJPE, B2RSK8, M4Y4B4, P85MWH, build 712): Metal's pipeline validation does
+ * not return an error for a SRC1 blend factor on a colour attachment other than 0, it ASSERTS ("validateWithDevice:5101: failed assertion
+ * `Render Pipeline Descriptor Validation` ... color render target(2) is using a blend factor (MTLBlendFactorSource1Color) which can only be used
+ * for render target 0 / Dual source blending is used in combination with multiple render targets") and the game ends. D3D12 hands every
+ * target RT0's blend description when IndependentBlendEnable is 0, and a disabled blend keeps whatever factors the game left in it. A SRC1
+ * factor can only be honoured on target 0, with blending on, when target 0 is the only valid target; anywhere else it is neutralised. Every
+ * pipeline this changes aborts the process today. */
+static int mad_blend_factor_is_src1(enum WMTBlendFactor f) {
+    return f == WMTBlendFactorSource1Color || f == WMTBlendFactorSource1Alpha ||
+           f == WMTBlendFactorOneMinusSource1Color || f == WMTBlendFactorOneMinusSource1Alpha;
+}
+static int mad_color_has_src1(const struct WMTColorAttachmentBlendInfo *c) {
+    return mad_blend_factor_is_src1(c->src_rgb_blend_factor) || mad_blend_factor_is_src1(c->dst_rgb_blend_factor) ||
+           mad_blend_factor_is_src1(c->src_alpha_blend_factor) || mad_blend_factor_is_src1(c->dst_alpha_blend_factor);
+}
+static void mad_color_passthrough(struct WMTColorAttachmentBlendInfo *c) {   /* "no blending" as Metal wants it written */
+    c->blending_enabled = false;
+    c->src_rgb_blend_factor = c->src_alpha_blend_factor = WMTBlendFactorOne;
+    c->dst_rgb_blend_factor = c->dst_alpha_blend_factor = WMTBlendFactorZero;
+}
+static void mad_color_drop_src1(struct WMTColorAttachmentBlendInfo *c) {   /* the round-660 mapping: SRC1 -> ZERO, INV_SRC1 -> ONE */
+    enum WMTBlendFactor *f[4] = { &c->src_rgb_blend_factor, &c->dst_rgb_blend_factor, &c->src_alpha_blend_factor, &c->dst_alpha_blend_factor };
+    unsigned k;
+    for (k = 0; k < 4; k++) {
+        if (*f[k] == WMTBlendFactorSource1Color || *f[k] == WMTBlendFactorSource1Alpha) *f[k] = WMTBlendFactorZero;
+        else if (*f[k] == WMTBlendFactorOneMinusSource1Color || *f[k] == WMTBlendFactorOneMinusSource1Alpha) *f[k] = WMTBlendFactorOne;
+    }
+}
+/* How many targets changed; *first is the first of them. */
+static unsigned mad_rp_neutralise_src1(struct WMTRenderPipelineInfo *rp, unsigned *first) {
+    unsigned i, n = 0, valid = 0;
+    for (i = 0; i < 8; i++) if (rp->colors[i].pixel_format != WMTPixelFormatInvalid) valid++;
+    for (i = 0; i < 8; i++) {
+        struct WMTColorAttachmentBlendInfo *c = &rp->colors[i];
+        if (!mad_color_has_src1(c)) continue;
+        if (!c->blending_enabled || i > 0) mad_color_passthrough(c);   /* blending off, or a target that has no second source */
+        else if (valid > 1) mad_color_drop_src1(c);                    /* target 0 beside a second valid target */
+        else continue;                                                 /* the one honoured case: target 0, blending on, the only target */
+        if (!n && first) *first = i;
+        n++;
+    }
+    return n;
 }
 /* The pipeline as Metal builds it; one second try without the dual-source factors after that one refusal (see above). The first
  * refusal is logged here; err holds the second one's, or nothing when it worked. */
@@ -14117,6 +14162,45 @@ static UINT64 mad_texture_view_id(struct mad_device *d, struct mad_resource *r, 
     }
     if (want == r->tex_type && lvl0 == 0 && nlvl == r->tex_mips && sl0 == 0 && nsl == r->tex_layers && pf == r->tex_pf && swz == MAD_SWZ_IDENTITY)
         return r->gpu_resource_id;
+    {   /* madeira-bcd (Kingdom Come: Deliverance II, 57V22R / YMMYN8): Metal validation aborts immediately if a texture view's pixel format
+         * belongs to a different bit-width/compatibility group than its source texture (e.g. R32Uint over RG8Unorm). Fall back to the texture's
+         * own format before creating the view so Metal never terminates the process. */
+        uint32_t s_raw = (uint32_t)r->tex_pf & ~0x00F00000u, w_raw = (uint32_t)pf & ~0x00F00000u;
+        int s_grp = 0, w_grp = 0;
+        for (int pass = 0; pass < 2; pass++) {
+            uint32_t raw = pass ? w_raw : s_raw;
+            int grp = 0;
+            switch (raw) {
+            case 1: case 10: case 11: case 12: case 13: case 14: grp = 1; break;                   /* 8-bit A8 / R8 */
+            case 20: case 22: case 23: case 24: case 25: grp = 2; break;                           /* 16-bit R16 */
+            case 30: case 31: case 32: case 33: case 34: grp = 3; break;                           /* 16-bit RG8 */
+            case 40: case 41: case 42: case 43: grp = 4; break;                                    /* 16-bit packed */
+            case 53: case 54: case 55: case 60: case 62: case 63: case 64: case 65:
+            case 70: case 71: case 72: case 73: case 74: case 80: case 81:
+            case 90: case 91: case 92: case 93: case 94: grp = 5; break;                           /* 32-bit ordinary */
+            case 103: case 104: case 105: case 110: case 112: case 113: case 114: case 115: grp = 6; break; /* 64-bit ordinary */
+            case 123: case 124: case 125: grp = 7; break;                                          /* 128-bit ordinary */
+            case 130: case 131: grp = 8; break;                                                    /* BC1 */
+            case 132: case 133: grp = 9; break;                                                    /* BC2 */
+            case 134: case 135: grp = 10; break;                                                   /* BC3 */
+            case 140: case 141: grp = 11; break;                                                   /* BC4 */
+            case 142: case 143: grp = 12; break;                                                   /* BC5 */
+            case 150: case 151: grp = 13; break;                                                   /* BC6H */
+            case 152: case 153: grp = 14; break;                                                   /* BC7 */
+            default: grp = 0; break;
+            }
+            if (pass) w_grp = grp; else s_grp = grp;
+        }
+        if (pf != r->tex_pf && s_grp && w_grp && s_grp != w_grp) {
+            static LONG said_fmt;
+            if (InterlockedIncrement(&said_fmt) <= 8)
+                d3d12_log("[madeira-d3d12] view-format-incompatible r#%u %s %ux%u: view pf=%u incompatible with texture pf=%u; using the texture's own format\n",
+                          r->serial, r->name ? r->name : "?", r->width, r->height, (unsigned)pf, (unsigned)r->tex_pf);
+            pf = r->tex_pf;
+            if (want == r->tex_type && lvl0 == 0 && nlvl == r->tex_mips && sl0 == 0 && nsl == r->tex_layers && swz == MAD_SWZ_IDENTITY)
+                return r->gpu_resource_id;
+        }
+    }
     if (want == WMTTextureTypeCube) nsl = 6;
     if (want == WMTTextureTypeCubeArray) nsl = (nsl / 6) * 6 ? (nsl / 6) * 6 : 6;
     EnterCriticalSection(&d->view_lock);   /* ml1049 */
@@ -19892,7 +19976,7 @@ static HRESULT device_CreateGraphicsPipelineState_impl(ID3D12Device *This,
     int has_vd = 0, is_depth;
     static unsigned said_inputs, said_pso;
     struct mad_lzkey lzv, lzp;   /* madeira-bcd pso-lazy-libs */
-    int lz_on;
+    int lz_on, gs_object_library = 0;
     HRESULT hr;
     if (!desc || !out) return E_INVALIDARG;
     if (!desc->VS.pShaderBytecode) { d3d12_log("[madeira-d3d12] pipeline has no vertex shader\n"); return E_INVALIDARG; }
@@ -19930,14 +20014,20 @@ static HRESULT device_CreateGraphicsPipelineState_impl(ID3D12Device *This,
         if (desc->GS.pShaderBytecode && !mad_bc_is_dxbc(desc->GS.pShaderBytecode, desc->GS.BytecodeLength)) {   /* ml927: geometry-shader pipeline -> converter mesh emulation; ml1147: DXIL only */
             struct madeira_ir_input_layout *L = calloc(1, sizeof *L);
             struct mad_convert_opts ov, og;
+            obj_handle_t vertex;
             char gsname[64];
             if (!L) { pso_Release((ID3D12PipelineState *)p); return E_OUTOFMEMORY; }
             mad_build_input_layout(desc, p, L);
+            /* Modified by BCD (2026-12-02): a geometry object function has a specialised
+             * entry point. Keep its library and let the mesh pipeline link it with stage-in. */
+            gs_object_library = mad_cfg_int_pe("dxil-gs-object-library", 0) == 1;
             memset(&ov, 0, sizeof ov); ov.gs_emulation = 1; ov.topology = (UINT)desc->PrimitiveTopologyType; ov.layout = L->n ? L : NULL;
+            if (gs_object_library) { ov.lib_only = 1; ov.layout = L; }
             ov.lib2_out = &p->si_lib; ov.vs_output_size = &p->gs_vertex_size; ov.name_out = p->vs_name; ov.name_cap = sizeof p->vs_name;
-            p->vs_fn = mad_convert_stage_opts(d, rs, desc->VS.pShaderBytecode, desc->VS.BytecodeLength, NULL, &p->vs_lib, "VS(gs)",
-                                              vsin, 32, &nvsin, NULL, locs, &nl, &ov);
-            if (p->vs_fn) mad_apply_reflected_layout(p, rs, locs, nl, "VS");
+            vertex = mad_convert_stage_opts(d, rs, desc->VS.pShaderBytecode, desc->VS.BytecodeLength, NULL, &p->vs_lib, "VS(gs)",
+                                            vsin, 32, &nvsin, NULL, locs, &nl, &ov);
+            if (!gs_object_library) p->vs_fn = vertex;
+            if (vertex) mad_apply_reflected_layout(p, rs, locs, nl, "VS");
             memset(&og, 0, sizeof og); og.gs_emulation = 1; og.topology = (UINT)desc->PrimitiveTopologyType; og.gs_max_prims = &p->gs_max_prims;
             og.name_out = gsname; og.name_cap = sizeof gsname; gsname[0] = 0;
             nl = 0;
@@ -19948,16 +20038,18 @@ static HRESULT device_CreateGraphicsPipelineState_impl(ID3D12Device *This,
                 else gsname[0] = 0;
             }
             { UINT ln = L->n; free(L); L = NULL;
-            if (p->vs_fn && gsname[0] && (!ln || p->si_lib) && p->gs_max_prims) {
+            if (vertex && gsname[0] && p->gs_max_prims &&
+                (gs_object_library ? p->si_lib && p->gs_vertex_size : !ln || p->si_lib)) {
                 p->gs_emu = 1;
                 snprintf(p->gs_name, sizeof p->gs_name, "%s", gsname);
             } else {
                 d3d12_log("[madeira-d3d12] geometry pipeline: conversion incomplete (vs %d, gs '%s', stage-in %d, max prims %u); the geometry shader is DROPPED for this pipeline\n",
-                          !!p->vs_fn, gsname, !!p->si_lib, p->gs_max_prims);
+                          !!vertex, gsname, !!p->si_lib, p->gs_max_prims);
                 if (p->si_lib) { NSObject_release(p->si_lib); p->si_lib = 0; }
                 if (p->gs_lib) { NSObject_release(p->gs_lib); p->gs_lib = 0; }
                 if (p->vs_fn) { NSObject_release(p->vs_fn); p->vs_fn = 0; }
                 if (p->vs_lib) { NSObject_release(p->vs_lib); p->vs_lib = 0; }
+                gs_object_library = 0;
                 nvsin = 0; nl = 0;
             } }
         }
@@ -20020,6 +20112,12 @@ static HRESULT device_CreateGraphicsPipelineState_impl(ID3D12Device *This,
                     if (f[k] == D3D12_BLEND_SRC1_COLOR || f[k] == D3D12_BLEND_INV_SRC1_COLOR ||
                         f[k] == D3D12_BLEND_SRC1_ALPHA || f[k] == D3D12_BLEND_INV_SRC1_ALPHA)
                         flags |= MADEIRA_IR_PS_DUAL_SOURCE_BLEND;
+                {   /* round 714 (M1 S1): SRC1 beside a second valid target aborts Metal today and is neutralised below (mad_rp_neutralise_src1):
+                     * the pixel stage is not compiled for a second output either */
+                    UINT valid = 0;
+                    for (k = 0; k < desc->NumRenderTargets && k < 8; k++) if (desc->RTVFormats[k] != DXGI_FORMAT_UNKNOWN) valid++;
+                    if (valid > 1) flags &= ~MADEIRA_IR_PS_DUAL_SOURCE_BLEND;
+                }
                 if (desc->DSVFormat == DXGI_FORMAT_UNKNOWN) flags |= MADEIRA_IR_PS_DISABLE_DEPTH;
                 for (k = 0; k < desc->NumRenderTargets && k < 8; k++)
                     if (mad_format_is_unorm(desc->RTVFormats[k])) unorm |= 1u << k;
@@ -20101,7 +20199,7 @@ static HRESULT device_CreateGraphicsPipelineState_impl(ID3D12Device *This,
         mad_dxil_dump_one("gs", en, desc->GS.pShaderBytecode, desc->GS.BytecodeLength);
         mad_dxil_dump_one("ps", en, desc->PS.pShaderBytecode, desc->PS.BytecodeLength);
     }
-    if (!p->vs_fn || (desc->PS.pShaderBytecode && !p->ps_fn)) {
+    if ((!p->vs_fn && !gs_object_library) || (desc->PS.pShaderBytecode && !p->ps_fn)) {
         /* madeira-bcd pso-placeholder (bcd.cfg or the game's own file, off by
          * default): the ml1138 placeholder rule for a vertex or pixel stage the
          * converter refused -- the pipeline exists, has no Metal pipeline, and its
@@ -20112,7 +20210,7 @@ static HRESULT device_CreateGraphicsPipelineState_impl(ID3D12Device *This,
             LONG n = InterlockedIncrement(&g_pso_placeholders);
             if (n <= 16 || !(n % 500))
                 d3d12_log("[madeira-d3d12] pso-placeholder: the %s stage did not convert; returning a placeholder "
-                          "pipeline whose draws are skipped (%ld so far)\n", !p->vs_fn ? "vertex" : "pixel", (long)n);
+                          "pipeline whose draws are skipped (%ld so far)\n", !p->vs_fn && !gs_object_library ? "vertex" : "pixel", (long)n);
             hr = pso_QI((ID3D12PipelineState *)p, riid, out);
             pso_Release((ID3D12PipelineState *)p);
             return hr;
@@ -20231,6 +20329,15 @@ static HRESULT device_CreateGraphicsPipelineState_impl(ID3D12Device *This,
                          (unsigned)b->BlendOp, (unsigned)b->BlendOpAlpha, (unsigned)b->RenderTargetWriteMask);
         }
     }
+    {   /* round 714 (M1 S1): SRC1 factors where Metal cannot honour them end the process; see mad_rp_neutralise_src1 */
+        unsigned first = 0, n = mad_rp_neutralise_src1(&rp, &first);
+        if (n) {
+            static LONG said;
+            if (InterlockedIncrement(&said) <= 8)
+                d3d12_log("[madeira-d3d12] ml-r714 SRC1 blend factors on %u target(s), first target %u, are not valid there (Metal ends the "
+                          "process for them): built without them (vs '%s')\n", n, first, p->vs_name[0] ? p->vs_name : "?");
+        }
+    }
     rp.depth_pixel_format = WMTPixelFormatInvalid;
     rp.stencil_pixel_format = WMTPixelFormatInvalid;
     if (desc->DSVFormat != DXGI_FORMAT_UNKNOWN) {
@@ -20276,7 +20383,11 @@ static HRESULT device_CreateGraphicsPipelineState_impl(ID3D12Device *This,
         if (!p->rps && p->gs_emu == 2) {   /* the placeholder below takes it */
             static unsigned said; if (said++ < 8) d3d12_log("[madeira-d3d12] DXIL tessellation pipeline: Metal refused it (vs '%s' ps '%s')\n", p->vs_name, p->ps_name);
             p->gs_emu = 0;
-        } else if (!p->rps) { p->gs_emu = 0; d3d12_log("[madeira-d3d12] geometry pipeline: falling back to a plain vertex pipeline (geometry shader DROPPED)\n"); }
+        } else if (!p->rps) {
+            p->gs_emu = 0;
+            if (!gs_object_library)
+                d3d12_log("[madeira-d3d12] geometry pipeline: falling back to a plain vertex pipeline (geometry shader DROPPED)\n");
+        }
     }
     /* ml1086: a hull+domain pipeline gets NO plain vertex pipeline. Its pixel
      * shader is fed by the domain shader, so the VS->PS pairing Metal checks
@@ -20285,7 +20396,7 @@ static HRESULT device_CreateGraphicsPipelineState_impl(ID3D12Device *This,
      * pipeline the game cannot create is a material it never draws. Only a
      * patch-list draw can use such a pipeline, and those go through the mesh
      * pipelines below. */
-    if (!p->gs_emu && !p->has_tess) {
+    if (!p->gs_emu && !p->has_tess && !gs_object_library) {
         if (mad_pso_lazy_on() && !(desc->GS.pShaderBytecode && desc->GS.BytecodeLength)) {
             /* madeira-bcd: descriptors kept, built by mad_pso_realize */
             p->lazy = 1; p->rp = rp; p->has_vd = has_vd; if (has_vd) p->vd = vd;
@@ -21302,6 +21413,133 @@ static void STDMETHODCALLTYPE list_ResourceBarrier(ID3D12GraphicsCommandList *Th
         else { c->u.barrier.all = 1; c->u.barrier.cls_noref = BC_ALL; }
     }
 }
+/* madeira-bcd indirect-expand (2026-11-21; Teardown through BCD Dock, build 686, a tester's six sessions on an
+ * iPhone19,2: "half the scene isn't there"). A signature with more than one argument was refused and every draw that
+ * went through it was lost: Teardown makes eleven of them (a root constant buffer view and a draw, 24 and 32 bytes a
+ * record; a constant buffer view, a vertex buffer, an index buffer and an indexed draw, 64 bytes) and draws much of
+ * its world with them. Metal has no per-record root or buffer bindings in an indirect draw; a faithful replay needs
+ * an indirect command buffer filled by a compute pass. Until then, opt in per game (bcd.cfg or the game's file:
+ * indirect-expand = 1): when the argument buffer is an UPLOAD heap (written by the CPU), the records are read here and
+ * each becomes the calls the program would have made: its root views and constants, its vertex and index buffers, then
+ * its draw or dispatch. A record whose draw has a zero count draws nothing, as on Windows.
+ *
+ * The records are a SNAPSHOT taken when the call is RECORDED. D3D12 reads them when the list EXECUTES, so a program that
+ * writes the buffer after recording (a list recorded once and executed every frame while its records change, or records
+ * filled between Close and ExecuteCommandLists) draws stale or empty records here. That is why the switch is off by
+ * default: turn it on only for a game known to fill its records before recording (Teardown does).
+ *
+ * Only UPLOAD heaps: a CUSTOM heap can be written by the GPU. A CPU-written (UPLOAD) count buffer is honoured, read at
+ * record time too; any other count buffer cannot be read here, so every record up to MaxCommandCount is issued, and a
+ * program that leaves stale records past its count draws them. At most 8192 records, as the single-argument path.
+ * The draw or dispatch must be the last argument (D3D12 requires it). The state the signature set is undefined after
+ * the call, as D3D12 says, so the recorded bindings may stay. Anything else is still skipped, and the skip line names
+ * the reason. tests/host/check-d3d12-indirect-expand.py. */
+static int g_indirect_expand = -1;
+static unsigned mad_indirect_arg_size(const D3D12_INDIRECT_ARGUMENT_DESC *a) {
+    switch (a->Type) {
+    case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW: return 16;
+    case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED: return 20;
+    case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH: return 12;
+    case D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW: return 16;
+    case D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW: return 16;
+    case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT:   /* 1..64 values: the root constants' limit; 0 or more is not expanded */
+        return a->Constant.Num32BitValuesToSet >= 1 && a->Constant.Num32BitValuesToSet <= 64 ? a->Constant.Num32BitValuesToSet * 4 : 0;
+    case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW:
+    case D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW:
+    case D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW: return 8;
+    default: return 0;   /* not expanded */
+    }
+}
+/* 1: every record is recorded as plain calls. 0: the call must still be skipped; `why` names the reason for the log. */
+static int mad_indirect_expand(ID3D12GraphicsCommandList *This, struct mad_cmdsig *cs, UINT max_count,
+                               ID3D12Resource *args, UINT64 args_off, ID3D12Resource *count_buf, UINT64 count_off,
+                               const char **why) {
+    struct mad_list *l = (struct mad_list *)This;
+    struct mad_resource *ar = (struct mad_resource *)args;
+    UINT stride = cs->desc.ByteStride, natural = 0, i, n, count = max_count, last = cs->desc.NumArgumentDescs - 1;
+    int compute = 0, draws = 0;
+    static unsigned said_count, said_cap;
+    if (g_indirect_expand < 0) g_indirect_expand = mad_cfg_int_pe("indirect-expand", 0) ? 1 : 0;   /* bcd.cfg or the game's file indirect-expand = 1: records are a snapshot taken at record time (see above) */
+    if (!g_indirect_expand) { *why = "indirect-expand is off"; return 0; }
+    for (i = 0; i < cs->desc.NumArgumentDescs; i++) {
+        unsigned sz = mad_indirect_arg_size(&cs->args[i]);
+        if (!sz) { *why = cs->args[i].Type == D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT ? "a root constant argument with 0 or more than 64 values"
+                                                                                     : "an argument type this build does not expand"; return 0; }
+        natural += sz;
+        if (cs->args[i].Type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH) compute = 1;
+        if (cs->args[i].Type <= D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH) {
+            draws++;
+            if (i != last) { *why = "a draw or dispatch that is not the last argument"; return 0; }
+        }
+    }
+    if (draws != 1) { *why = "not exactly one draw or dispatch per record"; return 0; }
+    if (!stride) stride = natural;
+    if (stride < natural) { *why = "a stride shorter than its arguments"; return 0; }
+    if (!ar || !ar->cpu || ar->heap != D3D12_HEAP_TYPE_UPLOAD) { *why = "an argument buffer that is not an UPLOAD heap"; return 0; }
+    if (count > 8192) {
+        if (said_cap++ < 4) d3d12_log("[madeira-d3d12] ExecuteIndirect expansion: %u records capped at 8192\n", count);
+        count = 8192;
+    }
+    if (count_buf) {
+        struct mad_resource *cr = (struct mad_resource *)count_buf;
+        if (cr->cpu && cr->heap == D3D12_HEAP_TYPE_UPLOAD && count_off < cr->size && cr->size - count_off >= 4) {
+            UINT32 cnt;
+            memcpy(&cnt, (const unsigned char *)cr->cpu + count_off, 4);
+            if (cnt < count) count = cnt;
+        } else if (said_count++ < 1) {
+            d3d12_log("[madeira-d3d12] ExecuteIndirect expansion: the count buffer is not CPU-written; issuing all %u records\n", max_count);
+        }
+    }
+    if (args_off >= ar->size) count = 0;
+    else if ((ar->size - args_off) / stride < count) count = (UINT)((ar->size - args_off) / stride);
+    for (n = 0; n < count; n++) {
+        const unsigned char *p = (const unsigned char *)ar->cpu + args_off + (UINT64)n * stride;
+        for (i = 0; i < cs->desc.NumArgumentDescs; i++) {
+            const D3D12_INDIRECT_ARGUMENT_DESC *a = &cs->args[i];
+            switch (a->Type) {
+            case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW: {
+                UINT32 v[4]; memcpy(v, p, 16); p += 16;
+                if (v[0] && v[1]) list_DrawInstanced(This, v[0], v[1], v[2], v[3]);
+                break; }
+            case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED: {
+                UINT32 v[5]; memcpy(v, p, 20); p += 20;
+                if (v[0] && v[1]) list_DrawIndexedInstanced(This, v[0], v[1], v[2], (INT)v[3], v[4]);
+                break; }
+            case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH: {
+                UINT32 v[3]; memcpy(v, p, 12); p += 12;
+                if (v[0] && v[1] && v[2]) list_Dispatch(This, v[0], v[1], v[2]);
+                break; }
+            case D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW: {
+                D3D12_VERTEX_BUFFER_VIEW vb; memcpy(&vb, p, 16); p += 16;
+                list_IASetVertexBuffers(This, a->VertexBuffer.Slot, 1, &vb);
+                break; }
+            case D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW: {
+                D3D12_INDEX_BUFFER_VIEW ib; memcpy(&ib, p, 16); p += 16;
+                list_IASetIndexBuffer(This, &ib);
+                break; }
+            case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT: {
+                UINT cn = a->Constant.Num32BitValuesToSet;
+                if (compute) list_SetComputeRoot32BitConstants(This, a->Constant.RootParameterIndex, cn, p, a->Constant.DestOffsetIn32BitValues);
+                else list_SetGraphicsRoot32BitConstants(This, a->Constant.RootParameterIndex, cn, p, a->Constant.DestOffsetIn32BitValues);
+                p += cn * 4;
+                break; }
+            case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW:
+            case D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW:
+            case D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW: {
+                UINT64 va; UINT index;
+                memcpy(&va, p, 8); p += 8;
+                index = a->Type == D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW ? a->ConstantBufferView.RootParameterIndex
+                      : a->Type == D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW ? a->ShaderResourceView.RootParameterIndex
+                      : a->UnorderedAccessView.RootParameterIndex;
+                if (compute) mad_record_croot(l, index, va, 1);
+                else mad_record_root(l, index, va, 1);
+                break; }
+            default: break;
+            }
+        }
+    }
+    return 1;
+}
 /* ml889: ExecuteIndirect. D3D12's argument records are byte-for-byte Metal's
  * indirect argument structs (DRAW_ARGUMENTS == MTLDrawPrimitivesIndirectArguments,
  * DRAW_INDEXED_ARGUMENTS == MTLDrawIndexedPrimitivesIndirectArguments,
@@ -21315,10 +21553,17 @@ static void STDMETHODCALLTYPE list_ExecuteIndirect(ID3D12GraphicsCommandList *Th
     struct mad_cmdsig *cs = (struct mad_cmdsig *)sig;
     struct mad_cmd *c;
     enum mad_ck kind;
-    static unsigned said_multi, said_count, said_big;
+    static unsigned said_multi, said_count, said_big, said_expand;
     if (!cs || !args || !max_count) return;
     if (cs->desc.NumArgumentDescs != 1) {
-        if (said_multi++ < 4) d3d12_log("[madeira-d3d12] ExecuteIndirect: signature with %u argument descs is not implemented; skipped\n", cs->desc.NumArgumentDescs);
+        const char *why = "";
+        if (mad_indirect_expand(This, cs, max_count, args, args_off, count_buf, count_off, &why)) {   /* madeira-bcd indirect-expand */
+            if (said_expand++ < 2)
+                d3d12_log("[madeira-d3d12] ExecuteIndirect: a %u-argument signature (stride %u, %u records at most) is recorded as plain draws from its CPU-written records (madeira-bcd indirect-expand)\n",
+                          cs->desc.NumArgumentDescs, cs->desc.ByteStride, max_count);
+            return;
+        }
+        if (said_multi++ < 4) d3d12_log("[madeira-d3d12] ExecuteIndirect: signature with %u argument descs is not implemented (%s); skipped\n", cs->desc.NumArgumentDescs, why);
         return;
     }
     switch (cs->args[0].Type) {
@@ -21939,6 +22184,47 @@ static HRESULT STDMETHODCALLTYPE device_EnqueueMakeResident(ID3D12Device10 *This
     if (!fence) return E_INVALIDARG;
     return fence_Signal(fence, value);   /* resident already; complete the request at once */
 }
+/* madeira-bcd: the Metal backing of these objects already exists. Like
+ * EnqueueMakeResident above, the opt-in can complete without moving memory.
+ * The D3D12 API accepts the owning heap for placed and reserved resources. */
+/* make-resident-test:begin */
+static int mad_make_resident_on(void) {
+    static volatile LONG on = -1;
+    if (on < 0) {
+        LONG enabled = mad_cfg_int_pe("d3d12-make-resident", 0) ? 1 : 0;   /* opt-in: acknowledge already-backed objects in MakeResident */
+        if (InterlockedCompareExchange(&on, enabled, -1) == -1 && enabled)
+            d3d12_log("[madeira-d3d12] d3d12-make-resident = 1 (opt-in)\n");
+    }
+    return on > 0;
+}
+static HRESULT STDMETHODCALLTYPE device_MakeResident(ID3D12Device10 *This, UINT count, ID3D12Pageable *const *objects) {
+    struct mad_device *device = (struct mad_device *)This;
+
+    if (!mad_make_resident_on()) return stub_ID3D12Device10_MakeResident(This, count, objects);
+    if (device->device_lost) return DXGI_ERROR_DEVICE_REMOVED;
+    if (count && !objects) return E_INVALIDARG;
+    for (UINT i = 0; i < count; ++i) {
+        ID3D12Pageable *obj = objects[i];
+        const void *vtbl;
+        if (!obj) return E_INVALIDARG;
+        vtbl = obj->lpVtbl;
+        if (vtbl == &g_res_vtbl) {
+            struct mad_resource *resource = (struct mad_resource *)obj;
+            if (resource->owner != device || resource->placed_heap || resource->reserved_bytes || resource->borrowed)
+                return E_INVALIDARG;
+        } else if (vtbl == &g_memheap_vtbl) {
+            if (((struct mad_memheap *)obj)->device != device) return E_INVALIDARG;
+        } else if (vtbl == &g_heap_vtbl) {
+            if (((struct mad_heap *)obj)->owner != device) return E_INVALIDARG;
+        } else if (vtbl == &g_qheap_vtbl) {
+            if (((struct mad_queryheap *)obj)->device != device) return E_INVALIDARG;
+        } else {
+            return E_INVALIDARG;
+        }
+    }
+    return S_OK;
+}
+/* make-resident-test:end */
 static void STDMETHODCALLTYPE device_RemoveDevice(ID3D12Device10 *This) {
     struct mad_device *d = (struct mad_device *)This;
     d3d12_log("[madeira-d3d12] RemoveDevice requested by the application\n");
@@ -22373,6 +22659,7 @@ static void build_vtables(void) {
     g_device_vtbl.GetCopyableFootprints1             = device_GetCopyableFootprints1;
     g_device_vtbl.CreateCommandQueue1                = device_CreateCommandQueue1;
     g_device_vtbl.SetResidencyPriority               = device_SetResidencyPriority;
+    g_device_vtbl.MakeResident                       = device_MakeResident;
     g_device_vtbl.EnqueueMakeResident                = device_EnqueueMakeResident;
     g_device_vtbl.RemoveDevice                       = device_RemoveDevice;
     g_device_vtbl.SetBackgroundProcessingMode        = device_SetBackgroundProcessingMode;
@@ -23089,6 +23376,13 @@ static void mad_lsfg_show(struct mad_swapchain *s, struct lsfg_bridge_frame *lf,
             MTLCommandEncoder_endEncoding(enc);
         }
         if (i + 1 == n || i + 1 == 3) { MTLCommandBuffer_encodeSignalEvent(cb, (obj_handle_t)lf->done_event, lf->done_value); signalled = 1; }
+        {   /* madeira-bcd frames made (build 707): this present is a frame Lossless Scaling made, not the game's: winemetal counts it into
+             * the app's ring of frames made (MadeiraCtl op 31 marks this thread's next present; tools/patch-winemetal-frames-made.py) */
+            struct madeira_ctl_args made;
+            memset(&made, 0, sizeof made);
+            made.op = 31;
+            MadeiraCtl(&made);
+        }
         MTLCommandBuffer_presentDrawable(cb, dr);
         MTLCommandBuffer_commit(cb);
     }

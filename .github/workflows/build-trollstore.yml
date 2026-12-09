@@ -1501,6 +1501,12 @@ jobs:
       - name: Patch DXMT D3D9 index-buffer range refresh
         run: python3 tools/patch-dxmt-d9-ib-range.py
 
+      # Claude/bcd: taken from upstream bcd-games (BCD 0.1.1005). continue-on-error: the build goes on if the
+      # pinned DXMT differs from upstream's at this spot (the patch then is not applied).
+      - name: Patch DXMT D3D9 vertex-buffer range refresh (upstream)
+        continue-on-error: true
+        run: python3 tools/patch-dxmt-d9-vb-range.py
+
       # Far Cry 2 (Z7CADQ, round 624 agent D2 S16): with MADEIRA_FRAME_STATS (off by default) GetData times its park on the GPU
       # fence and [d3d9-query] gets a third line, parked ms a frame and issue-to-complete percentiles. Without it nothing changes.
       # After the index-range patch (same census file); before the i386 farm key, which hashes it.
@@ -1524,6 +1530,12 @@ jobs:
       # game's file sets it) answers a timestamp query pending 2 s as complete. The i386 d3d11.dll and d3d11-src.dll. Before the farm key.
       - name: Patch DXMT D3D11 stuck query report
         run: python3 tools/patch-dxmt-d11-query-stuck.py
+
+      # Claude/bcd: taken from upstream bcd-games (BCD 0.1.1005). continue-on-error: the build goes on if the
+      # pinned DXMT differs from upstream's at this spot (the patch then is not applied).
+      - name: Patch DXMT D3D11 event query parking (upstream)
+        continue-on-error: true
+        run: python3 tools/patch-dxmt-d11-query-park.py
 
       # Alan Wake (A6232G, round 630 agent O1 S3): 67 pipelines a run failed ("Fragment input(s) user(NORMAL0) ... not written by vertex
       # shader") because the SM3 vertex-output walk dropped NORMAL/TANGENT/BINORMAL/BLENDWEIGHT/BLENDINDICES/DEPTH; it emits them now,
